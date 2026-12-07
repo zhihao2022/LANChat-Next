@@ -43,7 +43,6 @@ pub struct TrayMenuItems {
 }
 
 #[cfg(feature = "desktop")]
-
 /// 根据设备内存和文件大小计算最优分块大小
 fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
     #[cfg(feature = "desktop")]
@@ -59,14 +58,8 @@ fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
         // 使用可用内存的 80%（大胆使用内存以获得更快的速度）
         let max_chunk_memory = available_memory * 80 / 100;
 
-        // 动态计算分块大小：使用可用内存的 80%，但最小 50MB，最大 500MB
-        let chunk_size = std::cmp::max(
-            50 * 1024 * 1024, // 最小 50MB
-            std::cmp::min(
-                max_chunk_memory,  // 使用可用内存的 80%
-                500 * 1024 * 1024, // 最大 500MB
-            ),
-        );
+        // 动态计算分块大小：使用可用内存的 80%，但限制在 [50MB, 500MB]
+        let chunk_size = max_chunk_memory.clamp(50 * 1024 * 1024, 500 * 1024 * 1024);
 
         println!(
             "[Command] 系统可用内存: {} MB",
@@ -94,6 +87,8 @@ fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
 
 /// 统一的文件上传实现
 /// 接受一个实现了 AsyncRead 的文件对象
+// 参数由各调用点累积而来，改结构体会牵动全部调用方；此处保留平铺签名。
+#[allow(clippy::too_many_arguments)]
 async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     app: &tauri::AppHandle,
     state: &State<'_, DbState>,
@@ -162,7 +157,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
             .iter()
             .find(|p| {
                 p.addr
-                    .starts_with(&peer_addr.split(':').next().unwrap_or(""))
+                    .starts_with(peer_addr.split(':').next().unwrap_or(""))
             })
             .map(|p| p.available_memory_mb)
             .unwrap_or(1024)
@@ -188,7 +183,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         adjusted_chunk_size / (1024 * 1024)
     );
 
-    let total_chunks = (file_size + adjusted_chunk_size - 1) / adjusted_chunk_size;
+    let total_chunks = file_size.div_ceil(adjusted_chunk_size);
 
     println!(
         "[Command] 开始分块上传: 文件大小={}, 分块大小={}, 总分块数={}",
@@ -618,8 +613,7 @@ pub async fn send_file(
     );
 
     // 处理 file:// URI 格式
-    let actual_path = if file_path.starts_with("file://") {
-        let path_without_prefix = &file_path[7..];
+    let actual_path = if let Some(path_without_prefix) = file_path.strip_prefix("file://") {
         urlencoding::decode(path_without_prefix)
             .map_err(|e| format!("解码 URI 失败: {}", e))?
             .to_string()
@@ -943,19 +937,17 @@ pub async fn get_theme_list() -> Result<Vec<serde_json::Value>, String> {
 
     if theme_dir.exists() {
         if let Ok(entries) = std::fs::read_dir(&theme_dir) {
-            for entry in entries {
-                if let Ok(entry) = entry {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("css") {
-                        if let Some(file_name) = path.file_stem().and_then(|s| s.to_str()) {
-                            themes.push(serde_json::json!({
-                                "name": file_name,
-                                "display_name": file_name,
-                                "is_custom": true,
-                                "is_builtin": false,
-                                "path": path.to_string_lossy()
-                            }));
-                        }
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("css") {
+                    if let Some(file_name) = path.file_stem().and_then(|s| s.to_str()) {
+                        themes.push(serde_json::json!({
+                            "name": file_name,
+                            "display_name": file_name,
+                            "is_custom": true,
+                            "is_builtin": false,
+                            "path": path.to_string_lossy()
+                        }));
                     }
                 }
             }
@@ -1242,6 +1234,12 @@ impl AndroidShareState {
     }
 }
 
+impl Default for AndroidShareState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[tauri::command]
 pub async fn open_saf_picker() -> Result<(), String> {
     #[cfg(target_os = "android")]
@@ -1256,6 +1254,8 @@ pub async fn open_saf_picker() -> Result<(), String> {
 
 #[tauri::command]
 #[allow(unused_variables)]
+// Tauri IPC 的参数列表由前端 invoke 的命名参数决定，不能合并成结构体。
+#[allow(clippy::too_many_arguments)]
 pub async fn send_file_from_fd(
     app: tauri::AppHandle,
     state: State<'_, DbState>,

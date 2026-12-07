@@ -531,6 +531,8 @@ async fn start_send_http(
 }
 
 // 非 Tauri 环境下的文件上传（web 端用）
+// 参数由上传上下文累积而来，抽取结构体收益不大；保留平铺签名。
+#[allow(clippy::too_many_arguments)]
 async fn upload_to_receiver(
     _pool: &sqlx::Pool<sqlx::Sqlite>,
     _receiver_addr: &str,
@@ -550,7 +552,7 @@ async fn upload_to_receiver(
 
     // 分块上传到接收端
     let chunk_size = std::cmp::min(file_size.max(50 * 1024 * 1024), 100 * 1024 * 1024);
-    let total_chunks = (file_size + chunk_size - 1) / chunk_size;
+    let total_chunks = file_size.div_ceil(chunk_size);
 
     let mut reader = tokio::io::BufReader::new(file);
     let mut chunk_index = 0usize;
@@ -897,7 +899,7 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
         loop {
             match broadcast_rx.recv().await {
                 Ok(msg) => {
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
+                    if sender.send(Message::Text(msg)).await.is_err() {
                         break;
                     }
                 }
@@ -1715,7 +1717,7 @@ async fn upload_file_http(
                         "file_status": "accepted",
                         "file_path": instant_path,
                         "file_size": file_size,
-                        "file_id": instant_path.split('/').last().unwrap_or(&file_name),
+                        "file_id": instant_path.split('/').next_back().unwrap_or(&file_name),
                         "file_name": file_name,
                         "sender_msg_id": sender_msg_id,
                         "timestamp": std::time::SystemTime::now()
@@ -1768,7 +1770,7 @@ async fn upload_file_http(
                                 "file_status": "accepted",
                                 "file_path": instant_path,
                                 "file_size": file_size,
-                                "file_id": instant_path.split('/').last().unwrap_or(&file_name),
+                                "file_id": instant_path.split('/').next_back().unwrap_or(&file_name),
                                 "file_name": file_name,
                                 "sender_msg_id": sender_msg_id,
                                 "timestamp": std::time::SystemTime::now()
@@ -2601,21 +2603,17 @@ async fn get_theme_list_http() -> impl IntoResponse {
 
         if theme_dir.exists() {
             if let Ok(entries) = std::fs::read_dir(&theme_dir) {
-                for entry in entries {
-                    if let Ok(entry) = entry {
-                        let path = entry.path();
-                        if path.is_file()
-                            && path.extension().and_then(|s| s.to_str()) == Some("css")
-                        {
-                            if let Some(file_name) = path.file_stem().and_then(|s| s.to_str()) {
-                                themes.push(serde_json::json!({
-                                    "name": file_name,
-                                    "display_name": file_name,
-                                    "is_custom": true,
-                                    "is_builtin": false,
-                                    "path": path.to_string_lossy()
-                                }));
-                            }
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("css") {
+                        if let Some(file_name) = path.file_stem().and_then(|s| s.to_str()) {
+                            themes.push(serde_json::json!({
+                                "name": file_name,
+                                "display_name": file_name,
+                                "is_custom": true,
+                                "is_builtin": false,
+                                "path": path.to_string_lossy()
+                            }));
                         }
                     }
                 }

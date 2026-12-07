@@ -94,7 +94,7 @@ impl PeerManager {
                 );
                 return true; // 重新上线，返回 true
             }
-            return false; // 只是更新，返回 false
+            false // 只是更新，返回 false
         } else {
             // 新用户
             let peer = Peer {
@@ -110,7 +110,7 @@ impl PeerManager {
                 name, id, available_memory_mb
             );
             peers.insert(id, peer);
-            return true; // 新用户，返回 true
+            true // 新用户，返回 true
         }
     }
 

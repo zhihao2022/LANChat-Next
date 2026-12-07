@@ -173,7 +173,7 @@ pub async fn send_json_via_ws(peer_addr: &str, json: &str) -> Result<(), String>
             use futures_util::SinkExt;
             use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
             ws_stream
-                .send(WsMessage::Text(json.to_string().into()))
+                .send(WsMessage::Text(json.to_string()))
                 .await
                 .map_err(|e| format!("发送 WS 消息失败: {}", e))?;
             let _ = ws_stream.close(None).await;

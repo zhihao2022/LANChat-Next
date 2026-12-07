@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub db_path: Option<String>,
@@ -9,16 +9,6 @@ pub struct Config {
     pub port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            db_path: None,
-            port: None,
-            lang: None,
-        }
-    }
 }
 
 /// 配置文件路径（平台标准配置目录下）
