@@ -1,0 +1,125 @@
+# AGENTS.md
+
+本文件面向在本仓库工作的 AI Agent 与人类贡献者。**开始修改前必读**。
+
+## 1. 项目概览
+
+LANChat 是一个局域网即时通信与文件传输应用，无注册、无中心服务器。
+
+- 平台：Linux 桌面、Windows 桌面（x64 / ARM64）、Android、独立 Web 服务端
+- 技术栈：Rust 2021 + Axum + SQLx/SQLite + tokio-tungstenite；桌面外壳为 Tauri v2；前端为原生 JS（无构建步骤，`src/` 即产物）
+- 版本：`0.1.5`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
+
+**安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
+
+> ⚠️ **当前状态：安全修复未完成。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 仍未修复。**不要在日常网络环境中运行本应用**，仅在隔离环境做构建与验证。详见 `docs/DEVELOPMENT_PLAN.md`。
+
+## 2. 架构地图
+
+```
+src/                      前端（无构建，直接由 Tauri/Web 服务端托管）
+  js/                     ui.js、app.js 等
+  css/                    含 vscode.css（来源待确认，见 §8）
+src-tauri/
+  src/main.rs             桌面端入口（required-features = ["desktop"]）
+  src/server_main.rs      Web 端入口（required-features = ["web"]）
+  src/lib.rs              桌面端装配：启动 HTTP 服务、UDP 发现、Tauri 插件
+  src/web_server.rs       Axum 路由与全部 HTTP/WS 处理（最大的文件，改动前先读）
+  src/network/discovery.rs  UDP 广播/组播发现（桌面版 + Web 版两套 start_listening）
+  src/network/messaging.rs  WS / 裸 TCP 消息发送
+  src/peers.rs            PeerManager：内存 peer 表
+  src/db.rs               SQLx/SQLite 持久化
+  src/commands.rs         Tauri IPC commands（含桌面端通知）
+  src/config_file.rs      配置读写
+src-tauri/tauri.conf.json 窗口、CSP、assetProtocol、打包目标
+```
+
+数据流：**UDP 发现 → PeerManager/DB → WS 发消息 → HTTP 分块上传/下载 → 前端渲染**。
+
+三个入口的差异：桌面端（`desktop` feature）额外启动 Tauri 外壳与单实例插件；Web 端（`web` feature，`--no-default-features`）只有 Axum 服务；Android 走 `tauri android` 并叠加 SAF/Share Intent 双轨文件路径（`android_fd.rs`）。
+
+## 3. 构建与测试
+
+```bash
+# 桌面端（本机架构）
+cd src-tauri && cargo build --release --bin lanchat --features desktop
+
+# Windows ARM64（本机实测通过，NSIS 与 MSI 两种格式均可产出）
+cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis
+cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles msi
+
+# Web 服务端
+cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features
+
+# Android
+cd src-tauri && cargo tauri android build --target aarch64
+
+# 质量门禁（当前全部为红，基线见 docs/DEVELOPMENT_PLAN.md §5 S0）
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+> ⚠️ **门禁现状**：`fmt` 有 191 处 diff（10 文件）、`clippy` 19 条告警、`cargo test` **0 个用例**。改动过 fmt/clippy 前先跑一遍看基线，别把既有告警算成自己引入的。
+> debug 构建在本机会因 `cl` `D8050` 在 `libsqlite3-sys` 处失败，加 `CARGO_PROFILE_DEV_DEBUG=0` 可绕过。
+
+Windows 注意事项：
+
+- `cargo tauri` 需要单独安装 `tauri-cli`（构建工具，不是业务依赖）。
+- **NSIS 与 MSI 在本机 ARM64 上均实测通过**（NSIS 2.59 MiB、MSI 3.71 MiB，MSI SummaryInformation `Platform = Arm64`）。CI 默认发 NSIS；MSI 需要 WiX，首次构建会联网下载。
+- 打包告警两条，暂不修改：`identifier` 以 `.app` 结尾（与 macOS bundle 后缀冲突）；bin 与 lib 同名 `lanchat` 导致 pdb 输出冲突（未来可能升级为硬错误）。
+- 本机若出现 `schannel: AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS`，说明进程无网络凭据，联网命令（下载 NSIS 工具链等）需在具备网络凭据的环境执行。
+- 运行时数据在 `%APPDATA%\lanchat\`（`config.json`、`*.db`），不在仓库内。
+
+## 4. 代码规范
+
+- Rust 2021，`cargo fmt` 默认风格。
+- **请求处理路径禁止 `unwrap()`/`expect()`**：网络输入永远可能畸形。错误要转成合适的 HTTP 状态码或丢弃数据包。
+- 日志用既有 `[模块]` 前缀风格，不打印密钥、token、完整路径、消息正文。
+- 前端**禁止**把不可信数据拼进 `innerHTML` / `outerHTML` / `insertAdjacentHTML`；用 `textContent` 或 `createElement`。这条是 P0-7 的根因。
+- 文件路径一律按 §5 处理，不要直接把用户/对端提供的字符串 `join` 到目录。
+- 改动 `Cargo.toml` 依赖后必须重跑 `cargo audit`，并在 PR 里说明新增依赖的必要性。
+
+## 5. 安全不变量（违反即视为回归）
+
+1. **所有网络入口必须认证**：`/api/*`、`/ws`、UDP 心跳、文件请求都要能回答"这个请求是谁发的"。
+2. **文件名必须净化**：只取 `Path::new(&name).file_name()`，拒绝绝对路径、`..`、`/`、`\`、NUL、Windows 保留名（`CON`、`NUL`、`COM1`…）。存储名由服务端生成 UUID，显示名单独入库。
+3. **落盘路径必须前缀校验**：目标目录与最终路径都 `canonicalize` 后确认 `final_path.starts_with(root)`。
+4. **不信任包内声明**：peer 地址以"已认证身份 + 来源地址"为准，不用 UDP 包里的端口做唯一定位。
+5. **不启动外部命令处理不可信输入**：禁止 `powershell -ExecutionPolicy Bypass`、`cmd /c`、shell 拼接。
+6. **密钥、口令、token 不入库、不入日志、不进版本控制。**
+7. **新依赖必须过 `cargo audit`**，且不得引入未审查的第三方二进制。
+
+## 6. 测试要求
+
+修复每个 P0 时必须同时补对应回归用例，至少覆盖：
+
+- 路径穿越：`..\..\x`、`C:\Windows\x`、`\\server\share\x`、`foo/../../x`、NUL 截断
+- 伪造 peer：同 ID 不同源地址、同 ID 换公钥
+- 未认证请求：所有 `/api/*` 与 `/ws` 无凭证时返回 401/403
+- XSS：peer 名称为 `<img src=x onerror=alert(1)>` 时按文本渲染
+- 传输：丢包重连、大文件、中断恢复
+
+## 7. 发布
+
+- 目标形态：**独立的 GitHub 公开仓库**，保留上游提交历史；**不向上游发 PR**。
+- 构建：GitHub Actions 自动构建 Windows x64/ARM64、Linux、Android。
+- 每个产物需附 SHA-256；发布密钥走 CI secret，不入库。
+
+## 8. 禁止事项
+
+- ❌ 提交 `*.db`、keystore、`config.json`、构建产物（`.gitignore` 已覆盖，别绕过）
+- ❌ 关闭杀毒/EDR、加排除项、用 Bypass 绕过执行策略
+- ❌ 在未完成 P0 修复的版本上做真实网络环境测试或对外分发
+- ❌ 在未确认版权人的情况下擅自填写 LICENSE 里的 Copyright 行
+- ❌ `src/css/vscode.css` 的来源未核实前，不扩大其使用范围（见 `docs/P0_REVIEW.md` §6）
+
+## 9. 已知未决问题
+
+见 `docs/DEVELOPMENT_PLAN.md` §8「开放决策」。当前主要三项：
+
+1. **LICENSE 版权人**——README 声称 MIT 但仓库无 `LICENSE` 文件，`Cargo.toml` 无 `license` 字段。**版权人未确认前不得填写 Copyright 行。**
+2. **是否保留 v1 心跳兼容**——`docs/DEVICE_AUTH_DESIGN.md` §4.4 的设计是"接受但标记 `unverified`、禁用于文件传输"；若可放弃与旧客户端互通，直接拒绝 v1 更简单。
+3. **TLS 落地阶段**——现排在 S6（P0 止血之后）；若要求 P0 阶段即加密，S4/S5/S7 需整体后移。
+
+认证模型（每实例 Ed25519 身份 + TOFU + TLS 指纹 pinning）已在 `docs/DEVICE_AUTH_DESIGN.md` 选定，不再是开放项。
