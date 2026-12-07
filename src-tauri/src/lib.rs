@@ -19,6 +19,7 @@ pub mod models;
 pub mod network;
 pub mod pathsafe;
 pub mod peers;
+pub mod trust;
 pub mod utils;
 pub mod web_server;
 
