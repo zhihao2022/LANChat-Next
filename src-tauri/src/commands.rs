@@ -976,11 +976,13 @@ pub async fn get_theme_css(theme_name: String) -> Result<String, String> {
     }
 
     // 自定义主题从用户目录读取
+    // 安全：theme_name 来自前端 IPC，直接拼进路径可穿越到任意文件，先净化。
     let home_dir = dirs::home_dir().ok_or("无法获取用户主目录")?;
-    let theme_path = home_dir
-        .join(".config")
-        .join("lanchat")
-        .join(format!("{}.css", theme_name));
+    let theme_dir = home_dir.join(".config").join("lanchat");
+    let safe_name = crate::pathsafe::sanitize_filename(&format!("{}.css", theme_name))
+        .map_err(|e| format!("非法主题名: {}", e))?;
+    let theme_path = crate::pathsafe::ensure_within(&theme_dir, &safe_name)
+        .map_err(|e| format!("主题路径不可访问: {}", e))?;
 
     if !theme_path.exists() {
         return Err(format!("主题文件不存在: {}", theme_path.display()));

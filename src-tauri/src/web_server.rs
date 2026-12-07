@@ -1632,6 +1632,29 @@ async fn upload_file_http(
             .into_response();
     }
 
+    // 安全：文件名来自网络，必须净化后才能参与路径拼接。
+    // 只允许单层文件名，拒绝 ../、绝对路径、盘符、NUL、Windows 保留名。
+    if !file_name.is_empty() {
+        match crate::pathsafe::sanitize_filename(&file_name) {
+            Ok(clean) => {
+                if clean != file_name {
+                    println!("[Web Server] 文件名已净化: {:?} -> {:?}", file_name, clean);
+                }
+                file_name = clean;
+            }
+            Err(e) => {
+                eprintln!("[Web Server] ✗ 非法文件名被拒绝: {:?} ({})", file_name, e);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("非法文件名: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let chunk_data = chunk_data.unwrap();
 
     // ── 第一块：智能命名协商 ──────────────────────────────────────────────
@@ -1896,8 +1919,58 @@ async fn upload_file_http(
     }
 
     // 临时文件路径（写入期间使用 .downloading 后缀）
-    let temp_path = download_dir.join(format!("{}.downloading", final_file_name));
-    let final_path = download_dir.join(&final_file_name);
+    // 安全：落盘前缀校验。download_dir 与最终路径都 canonicalize 后确认在下载目录内，
+    // 防止通过符号链接或畸形名称写出目录（pathsafe::ensure_within 内部处理）。
+    let root = match crate::pathsafe::ensure_root(&download_dir).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(
+                "[Web Server] ✗ 下载目录不可用: {} ({})",
+                download_dir.display(),
+                e
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "下载目录不可用".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let temp_path =
+        match crate::pathsafe::ensure_within(&root, format!("{}.downloading", final_file_name)) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[Web Server] ✗ 临时文件路径越界: {} ({})",
+                    final_file_name, e
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("非法文件名: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+    let final_path = match crate::pathsafe::ensure_within(&root, &final_file_name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "[Web Server] ✗ 最终文件路径越界: {} ({})",
+                final_file_name, e
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("非法文件名: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     // 第一块：创建/截断临时文件（不触碰已有的完整文件）
     if chunk_index == 0 {
@@ -2228,6 +2301,21 @@ async fn accept_file_http(
     let temp_path = row.0;
     let file_name = row.1;
 
+    // 安全：文件名最终来自对端，参与路径拼接前必须净化。
+    let file_name = match crate::pathsafe::sanitize_filename(&file_name) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("[Web Server] ✗ 非法文件名被拒绝: {:?} ({})", file_name, e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("非法文件名: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
     // 检查文件是否存在（可能还在上传中）
     if !std::path::Path::new(&temp_path).exists() {
         println!("[Web Server] ⏳ 文件还在下载中");
@@ -2241,9 +2329,9 @@ async fn accept_file_http(
             .into_response();
     }
 
-    // 确定最终保存路径
-    let final_path = if let Some(path) = payload.save_path {
-        std::path::PathBuf::from(path).join(&file_name)
+    // 确定最终保存目录
+    let target_dir = if let Some(path) = payload.save_path {
+        std::path::PathBuf::from(path)
     } else {
         let download_path = crate::db::get_download_path(&state.pool)
             .await
@@ -2255,7 +2343,31 @@ async fn accept_file_http(
                     .to_string()
             });
         println!("[Web Server] 使用默认下载路径: {}", download_path);
-        std::path::PathBuf::from(download_path).join(&file_name)
+        std::path::PathBuf::from(download_path)
+    };
+
+    // 安全：目标目录必须存在，最终路径必须落在该目录内（阻止 `..` 与绝对路径逃逸）。
+    if !target_dir.is_dir() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "目标目录不存在".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    let final_path = match crate::pathsafe::ensure_within(&target_dir, &file_name) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[Web Server] ✗ 保存路径越界: {:?} ({})", file_name, e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("非法保存路径: {}", e),
+                }),
+            )
+                .into_response();
+        }
     };
 
     println!("[Web Server] 最终路径: {:?}", final_path);
@@ -2336,44 +2448,99 @@ async fn download_file_http(
 ) -> impl IntoResponse {
     println!("[Web Server] 下载文件请求: {}", file_id);
 
-    // 首先尝试从数据库查询文件路径
-    // 通过 file_path 的文件名匹配
-    let file_path_result = sqlx::query_scalar::<_, String>(
-        "SELECT file_path FROM messages 
-         WHERE file_path IS NOT NULL 
-         AND (file_path LIKE ? OR content = ?)
+    // 安全：file_id 来自 URL 路径，必须净化后才能拼进 SQL 的 LIKE 与磁盘路径。
+    let safe_id = match crate::pathsafe::sanitize_filename(&file_id) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("[Web Server] ✗ 非法 file_id 被拒绝: {:?} ({})", file_id, e);
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("非法文件标识: {}", e),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // 下载目录是唯一允许读取的根，所有候选路径都必须落在其中（P0-3 任意文件读取）。
+    let download_dir = get_download_dir(&state.pool).await;
+    let root = match crate::pathsafe::ensure_root(&download_dir).await {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "下载目录不可用".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // 首先尝试从数据库查询文件路径（只落地于下载目录内的记录才可信）
+    let db_path: Option<String> = sqlx::query_scalar::<_, String>(
+        "SELECT file_path FROM messages \
+         WHERE file_path IS NOT NULL \
+         AND (file_path LIKE ? OR content = ?) \
          ORDER BY timestamp DESC LIMIT 1",
     )
-    .bind(format!("%/{}", file_id)) // 匹配路径末尾的文件名
-    .bind(&file_id)
+    .bind(format!("%/{}", safe_id)) // 匹配路径末尾的文件名
+    .bind(&safe_id)
     .fetch_optional(&state.pool)
-    .await;
+    .await
+    .ok()
+    .flatten();
 
-    let file_path = match file_path_result {
-        Ok(Some(path)) => {
-            println!("[Web Server] 从数据库找到文件路径: {}", path);
-            std::path::PathBuf::from(path)
+    let file_path = match db_path {
+        Some(path) => {
+            let candidate = std::path::PathBuf::from(&path);
+            match crate::pathsafe::ensure_within(&root, &candidate) {
+                Ok(p) => {
+                    println!("[Web Server] 从数据库找到文件路径: {}", p.display());
+                    p
+                }
+                Err(_) => {
+                    // 数据库里的路径在下载目录外：可能是历史脏数据或被篡改的记录，拒绝。
+                    eprintln!("[Web Server] ✗ 数据库路径越界，拒绝读取: {}", path);
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(ErrorResponse {
+                            error: "文件路径不可访问".to_string(),
+                        }),
+                    )
+                        .into_response();
+                }
+            }
         }
-        _ => {
-            println!("[Web Server] 数据库中未找到，尝试从下载目录查找");
-            // 没有找到记录，尝试从下载目录查找
-            let download_dir = get_download_dir(&state.pool).await;
-            download_dir.join(&file_id)
-        }
+        None => match crate::pathsafe::ensure_within(&root, &safe_id) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[Web Server] ✗ 下载路径越界: {:?} ({})", safe_id, e);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: format!("非法文件标识: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+        },
     };
 
     println!("[Web Server] 尝试读取文件: {}", file_path.display());
 
     match fs::read(&file_path).await {
         Ok(data) => {
-            // 根据文件扩展名设置 Content-Type
-            let content_type = if file_id.ends_with(".jpg") || file_id.ends_with(".jpeg") {
+            // 根据文件扩展名设置 Content-Type（用净化后的标识判断）
+            let lower = safe_id.to_ascii_lowercase();
+            let content_type = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
                 "image/jpeg"
-            } else if file_id.ends_with(".png") {
+            } else if lower.ends_with(".png") {
                 "image/png"
-            } else if file_id.ends_with(".gif") {
+            } else if lower.ends_with(".gif") {
                 "image/gif"
-            } else if file_id.ends_with(".webp") {
+            } else if lower.ends_with(".webp") {
                 "image/webp"
             } else {
                 "application/octet-stream"
@@ -2385,20 +2552,17 @@ async fn download_file_http(
                 .header(header::CONTENT_TYPE, content_type)
                 .header(
                     header::CONTENT_DISPOSITION,
-                    format!("inline; filename=\"{}\"", file_id),
+                    format!("inline; filename=\"{}\"", safe_id),
                 )
                 .body(Body::from(data))
                 .unwrap()
         }
         Err(e) => {
+            // 安全：不把完整磁盘路径回显给调用方。
             eprintln!("[Web Server] 文件不存在: {} - {}", file_path.display(), e);
             Response::builder()
                 .status(StatusCode::NOT_FOUND)
-                .body(Body::from(format!(
-                    "文件不存在: {} - {}",
-                    file_path.display(),
-                    e
-                )))
+                .body(Body::from("文件不存在"))
                 .unwrap()
         }
     }
@@ -2656,11 +2820,37 @@ async fn get_theme_css_http(Path(theme_name): Path<String>) -> impl IntoResponse
     }
 
     // 自定义主题从用户目录读取
+    // 安全：theme_name 来自 URL 路径，直接拼进磁盘路径可以穿越到 $HOME 任意位置，
+    // 因此先净化成单层文件名。
     if let Some(home_dir) = dirs::home_dir() {
-        let theme_path = home_dir
-            .join(".config")
-            .join("lanchat")
-            .join(format!("{}.css", theme_name));
+        let theme_path = match crate::pathsafe::sanitize_filename(&format!("{}.css", theme_name)) {
+            Ok(name) => {
+                let theme_dir = home_dir.join(".config").join("lanchat");
+                match crate::pathsafe::ensure_within(&theme_dir, &name) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        eprintln!("[Web Server] ✗ 主题名越界，拒绝读取: {}", theme_name);
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(ErrorResponse {
+                                error: "非法主题名".to_string(),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            Err(_) => {
+                eprintln!("[Web Server] ✗ 非法主题名，拒绝读取: {}", theme_name);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "非法主题名".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
 
         if theme_path.exists() {
             match std::fs::read_to_string(&theme_path) {

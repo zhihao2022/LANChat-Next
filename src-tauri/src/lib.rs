@@ -16,6 +16,7 @@ pub mod config_file;
 pub mod db;
 pub mod models;
 pub mod network;
+pub mod pathsafe;
 pub mod peers;
 pub mod utils;
 pub mod web_server;
