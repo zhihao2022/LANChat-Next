@@ -14,6 +14,7 @@ pub static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 pub mod android_fd;
 pub mod config_file;
 pub mod db;
+pub mod identity;
 pub mod models;
 pub mod network;
 pub mod pathsafe;

@@ -57,6 +57,13 @@ directories = "5.0"
 dirs = "5.0"
 urlencoding = "2.1"
 sysinfo = { version = "0.30", optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["rand_core", "pkcs8", "pem"] }
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+pkcs8 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+data-encoding = "2"
 
 # ━━━ 平台特定依赖（以下均为 [target.'cfg()'.dependencies] ━━━
 
@@ -95,3 +102,6 @@ opt-level = "z"       # 优化体积
 lto = true            # 链接时优化（thin LTO 更有利于体积）
 codegen-units = 1     # 更好的优化
 panic = "abort"       # 减小体积
+
+[dev-dependencies]
+x509-parser = "0.18"
