@@ -78,9 +78,9 @@ pub async fn start_announcing(port: u16, user_id: String, pool: sqlx::Pool<sqlx:
 
     println!("[UDP] 开始通过智能路由遍历发送心跳...");
 
-    use sysinfo::System;
     use std::collections::HashMap;
     use std::time::Instant;
+    use sysinfo::System;
     let mut sys = System::new();
     let target_addrs = get_smart_broadcast_addresses(port);
 
@@ -141,7 +141,8 @@ pub async fn start_announcing(port: u16, user_id: String, pool: sqlx::Pool<sqlx:
                             Ok(resolved) => {
                                 let list: Vec<_> = resolved.collect();
                                 if !list.is_empty() {
-                                    dns_cache.insert(with_port.clone(), (list.clone(), now + DNS_TTL));
+                                    dns_cache
+                                        .insert(with_port.clone(), (list.clone(), now + DNS_TTL));
                                 }
                                 list
                             }
@@ -259,10 +260,7 @@ pub async fn start_listening(
                         Ok(name) => name,
                         Err(_) => my_name.clone(),
                     };
-                    let reply = format!(
-                        "LANChat|ONLINE|{}|{}|{}|0|1",
-                        my_id, reply_name, port
-                    );
+                    let reply = format!("LANChat|ONLINE|{}|{}|{}|0|1", my_id, reply_name, port);
                     let target = format!("{}:{}", addr.ip(), peer_port);
                     let _ = socket.send_to(reply.as_bytes(), &target);
                 }
@@ -352,10 +350,7 @@ pub async fn start_listening(
                         Ok(name) => name,
                         Err(_) => my_name.clone(),
                     };
-                    let reply = format!(
-                        "LANChat|ONLINE|{}|{}|{}|0|1",
-                        my_id, reply_name, port
-                    );
+                    let reply = format!("LANChat|ONLINE|{}|{}|{}|0|1", my_id, reply_name, port);
                     let target = format!("{}:{}", addr.ip(), peer_port);
                     let _ = socket.send_to(reply.as_bytes(), &target);
                 }
@@ -382,4 +377,3 @@ pub async fn send_single_broadcast(
 
     Ok(())
 }
-

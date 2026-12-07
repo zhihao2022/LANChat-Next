@@ -1,5 +1,5 @@
-use crate::utils::generate_random_name;
-use sqlx::{Pool, Sqlite, sqlite::SqlitePool};
+﻿use crate::utils::generate_random_name;
+use sqlx::{sqlite::SqlitePool, Pool, Sqlite};
 use std::path::PathBuf;
 
 #[cfg(feature = "desktop")]
@@ -340,7 +340,10 @@ pub async fn save_file_message(
             .bind(new_id)
             .execute(pool)
             .await;
-        println!("[DB] 文件消息保存完成, id={}, sender_msg_id={}", new_id, new_id);
+        println!(
+            "[DB] 文件消息保存完成, id={}, sender_msg_id={}",
+            new_id, new_id
+        );
         Ok(new_id)
     }
 }
@@ -423,7 +426,7 @@ pub async fn create_upload_record(
 
     let new_id: i64 = {
         let result = sqlx::query(
-            "INSERT INTO messages (sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status) 
+            "INSERT INTO messages (sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status)
              VALUES ('me', ?, ?, 'file', ?, '', ?, ?, '0', ?)"
         )
         .bind(&receiver_id)
@@ -443,7 +446,10 @@ pub async fn create_upload_record(
         .bind(new_id)
         .execute(pool)
         .await;
-    println!("[DB] 上传记录创建完成, id={}, sender_msg_id={}", new_id, new_id);
+    println!(
+        "[DB] 上传记录创建完成, id={}, sender_msg_id={}",
+        new_id, new_id
+    );
     Ok(new_id)
 }
 
@@ -453,7 +459,10 @@ pub async fn update_upload_status(
     file_name: String,
     status: String,
 ) -> Result<(), String> {
-    println!("[DB] Web前端确认发送完毕，强制同步更新状态: {} -> {}", file_name, status);
+    println!(
+        "[DB] Web前端确认发送完毕，强制同步更新状态: {} -> {}",
+        file_name, status
+    );
     // 只要前端说传完了，不管后端之前以为它是 pending 还是 uploading，统统强制标为已发送！
     sqlx::query(
         "UPDATE messages SET file_status = ?, status = 'sent' WHERE sender_id = 'me' AND content = ?"
@@ -689,7 +698,7 @@ pub async fn create_received_file_record(
     file_path: String,
     file_size: u64,
     timestamp: i64,
-    sender_msg_id: &str,  // 发送端的 DB row ID，用于进度 DOM 查找
+    sender_msg_id: &str, // 发送端的 DB row ID，用于进度 DOM 查找
 ) -> Result<i64, String> {
     // 获取当前用户ID作为接收者
     let my_id = get_user_id(pool).await?;
@@ -901,17 +910,17 @@ pub async fn get_chat_history_with_offset(
 
     // 【核心修复】：在两处 SELECT 中加上了 status 字段
     let messages = sqlx::query_as::<_, crate::models::Message>(
-        "SELECT id, sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status 
+        "SELECT id, sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status
          FROM (
-            SELECT id, sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status 
-            FROM messages 
-            WHERE 
-                (sender_id = ? AND receiver_id = ?) OR 
+            SELECT id, sender_id, receiver_id, content, msg_type, timestamp, file_path, file_status, file_size, sender_msg_id, status
+            FROM messages
+            WHERE
+                (sender_id = ? AND receiver_id = ?) OR
                 (sender_id = ? AND (receiver_id = ? OR receiver_id IS NULL)) OR
                 (sender_id = 'me' AND receiver_id = ?)
-            ORDER BY timestamp DESC 
+            ORDER BY timestamp DESC
             LIMIT ? OFFSET ?
-         ) 
+         )
          ORDER BY timestamp ASC",
     )
     .bind(&my_id)
@@ -942,8 +951,8 @@ pub async fn save_network_message(
     let result = sqlx::query(
         "INSERT INTO messages (sender_id, receiver_id, content, msg_type, timestamp) VALUES (?, ?, ?, ?, ?)"
     )
-    .bind(from_id) 
-    .bind(&my_id)            
+    .bind(from_id)
+    .bind(&my_id)
     .bind(content)
     .bind(msg_type)
     .bind(timestamp as i64)
@@ -952,7 +961,7 @@ pub async fn save_network_message(
     .map_err(|e| format!("保存网络消息失败: {}", e))?;
 
     println!("[DB] 接收自网络的消息已保存到数据库");
-    
+
     // 返回生成的数据库行 ID
     Ok(result.last_insert_rowid())
 }
@@ -966,15 +975,17 @@ pub async fn get_latest_msg_id_by_file(
     // 尝试最多 3 次查询，每次间隔 50ms，应对写入延迟
     for _ in 0..3 {
         let res = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM messages WHERE sender_id = ? AND content = ? ORDER BY id DESC LIMIT 1"
+            "SELECT id FROM messages WHERE sender_id = ? AND content = ? ORDER BY id DESC LIMIT 1",
         )
         .bind(sender_id)
         .bind(file_name)
         .fetch_optional(pool)
         .await
         .unwrap_or(None);
-        
-        if res.is_some() { return res; }
+
+        if res.is_some() {
+            return res;
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
     None
@@ -994,17 +1005,21 @@ pub async fn get_sender_msg_id_by_file(
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("查询 sender_msg_id 失败: {}", e))?;
-    
+
     Ok(result.unwrap_or_default())
 }
 
 /// 清空与某个用户的聊天记录
-pub async fn clear_chat_history(pool: &sqlx::Pool<sqlx::Sqlite>, my_id: &str, peer_id: &str) -> Result<(), String> {
+pub async fn clear_chat_history(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    my_id: &str,
+    peer_id: &str,
+) -> Result<(), String> {
     println!("[DB] 清空与用户 {} 的聊天记录", peer_id);
     sqlx::query(
-        "DELETE FROM messages WHERE 
-        (sender_id = 'me' AND receiver_id = ?) OR 
-        (sender_id = ? AND (receiver_id = ? OR receiver_id IS NULL))"
+        "DELETE FROM messages WHERE
+        (sender_id = 'me' AND receiver_id = ?) OR
+        (sender_id = ? AND (receiver_id = ? OR receiver_id IS NULL))",
     )
     .bind(peer_id)
     .bind(peer_id)
@@ -1016,7 +1031,11 @@ pub async fn clear_chat_history(pool: &sqlx::Pool<sqlx::Sqlite>, my_id: &str, pe
 }
 
 /// 删除用户及其所有聊天记录
-pub async fn delete_user_and_history(pool: &sqlx::Pool<sqlx::Sqlite>, my_id: &str, peer_id: &str) -> Result<(), String> {
+pub async fn delete_user_and_history(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    my_id: &str,
+    peer_id: &str,
+) -> Result<(), String> {
     // 1. 删除消息
     clear_chat_history(pool, my_id, peer_id).await?;
     // 2. 从用户表删除
@@ -1036,12 +1055,10 @@ const CUSTOM_PEER_KEY_PREFIX: &str = "custom_peer_";
 /// 获取所有自定义 IP
 pub async fn get_custom_peers(pool: &sqlx::Pool<sqlx::Sqlite>) -> Vec<String> {
     let pattern = format!("{}%", CUSTOM_PEER_KEY_PREFIX);
-    match sqlx::query_as::<_, (String,)>(
-        "SELECT value FROM settings WHERE key LIKE ?",
-    )
-    .bind(&pattern)
-    .fetch_all(pool)
-    .await
+    match sqlx::query_as::<_, (String,)>("SELECT value FROM settings WHERE key LIKE ?")
+        .bind(&pattern)
+        .fetch_all(pool)
+        .await
     {
         Ok(rows) => rows.into_iter().map(|r| r.0).collect(),
         Err(e) => {
@@ -1111,11 +1128,10 @@ pub async fn set_notifications_enabled(
 
 /// 获取自动下载开关状态（默认开启）
 pub async fn get_auto_download(pool: &sqlx::Pool<sqlx::Sqlite>) -> bool {
-    let res = sqlx::query_as::<_, (String,)>( 
-        "SELECT value FROM settings WHERE key = 'auto_download'"
-    )
-    .fetch_one(pool)
-    .await;
+    let res =
+        sqlx::query_as::<_, (String,)>("SELECT value FROM settings WHERE key = 'auto_download'")
+            .fetch_one(pool)
+            .await;
 
     match res {
         Ok((val,)) => val == "true",
@@ -1140,11 +1156,9 @@ pub async fn set_auto_download(
 
 /// 获取端口（仅 Android 端使用，其他平台走 config.json）
 pub async fn get_port(pool: &sqlx::Pool<sqlx::Sqlite>) -> Option<u16> {
-    let res = sqlx::query_as::<_, (String,)>( 
-        "SELECT value FROM settings WHERE key = 'port'"
-    )
-    .fetch_one(pool)
-    .await;
+    let res = sqlx::query_as::<_, (String,)>("SELECT value FROM settings WHERE key = 'port'")
+        .fetch_one(pool)
+        .await;
 
     match res {
         Ok((val,)) => val.parse::<u16>().ok(),
@@ -1153,10 +1167,7 @@ pub async fn get_port(pool: &sqlx::Pool<sqlx::Sqlite>) -> Option<u16> {
 }
 
 /// 设置端口（仅 Android 端使用）
-pub async fn set_port(
-    pool: &sqlx::Pool<sqlx::Sqlite>,
-    port: u16,
-) -> Result<(), String> {
+pub async fn set_port(pool: &sqlx::Pool<sqlx::Sqlite>, port: u16) -> Result<(), String> {
     sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES ('port', ?)")
         .bind(port.to_string())
         .execute(pool)
@@ -1219,7 +1230,10 @@ pub async fn find_and_update_offered_record(
             .execute(pool)
             .await
             .map_err(|e| format!("更新 offered 为 downloading 失败: {}", e))?;
-        println!("[DB] 已更新 offered 记录(ID={}, sender_msg_id={}) 为 downloading，路径: {}", msg_id, sender_msg_id, file_path);
+        println!(
+            "[DB] 已更新 offered 记录(ID={}, sender_msg_id={}) 为 downloading，路径: {}",
+            msg_id, sender_msg_id, file_path
+        );
         Ok(Some((msg_id, sender_msg_id)))
     } else {
         Ok(None)
@@ -1247,7 +1261,7 @@ pub async fn get_sender_file_by_msg_id(
     msg_id: i64,
 ) -> Result<(String, String, i64), String> {
     sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT file_path, content, file_size FROM messages WHERE id = ? AND sender_id = 'me'"
+        "SELECT file_path, content, file_size FROM messages WHERE id = ? AND sender_id = 'me'",
     )
     .bind(msg_id)
     .fetch_one(pool)
@@ -1270,15 +1284,13 @@ pub async fn add_persisted_uri(
         .unwrap_or_default()
         .as_secs() as i64;
 
-    sqlx::query(
-        "INSERT OR IGNORE INTO persisted_uris (uri, msg_id, created_at) VALUES (?, ?, ?)"
-    )
-    .bind(uri)
-    .bind(msg_id)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|e| format!("添加持久化 URI 记录失败: {}", e))?;
+    sqlx::query("INSERT OR IGNORE INTO persisted_uris (uri, msg_id, created_at) VALUES (?, ?, ?)")
+        .bind(uri)
+        .bind(msg_id)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("添加持久化 URI 记录失败: {}", e))?;
 
     println!("[DB] 已添加持久化 URI: msg_id={}, uri={}", msg_id, uri);
     Ok(())
@@ -1316,7 +1328,7 @@ pub async fn get_oldest_persisted_uri(
 ) -> Result<Option<(i64, String, i64)>, String> {
     // 返回 (id, uri, msg_id)，按 created_at ASC
     let result = sqlx::query_as::<_, (i64, String, i64)>(
-        "SELECT id, uri, msg_id FROM persisted_uris ORDER BY created_at ASC LIMIT 1"
+        "SELECT id, uri, msg_id FROM persisted_uris ORDER BY created_at ASC LIMIT 1",
     )
     .fetch_optional(pool)
     .await
@@ -1325,15 +1337,11 @@ pub async fn get_oldest_persisted_uri(
 }
 
 /// 统计当前追踪的持久化 URI 数量
-pub async fn count_persisted_uris(
-    pool: &sqlx::Pool<sqlx::Sqlite>,
-) -> Result<i64, String> {
-    let result = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM persisted_uris"
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|e| format!("统计持久化 URI 数量失败: {}", e))?;
+pub async fn count_persisted_uris(pool: &sqlx::Pool<sqlx::Sqlite>) -> Result<i64, String> {
+    let result = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM persisted_uris")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| format!("统计持久化 URI 数量失败: {}", e))?;
     Ok(result)
 }
 
@@ -1342,13 +1350,11 @@ pub async fn get_msg_id_for_uri(
     pool: &sqlx::Pool<sqlx::Sqlite>,
     uri: &str,
 ) -> Result<Option<i64>, String> {
-    let result = sqlx::query_scalar::<_, i64>(
-        "SELECT msg_id FROM persisted_uris WHERE uri = ?"
-    )
-    .bind(uri)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("通过 URI 查询 msg_id 失败: {}", e))?;
+    let result = sqlx::query_scalar::<_, i64>("SELECT msg_id FROM persisted_uris WHERE uri = ?")
+        .bind(uri)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("通过 URI 查询 msg_id 失败: {}", e))?;
     Ok(result)
 }
 
@@ -1357,13 +1363,11 @@ pub async fn get_uri_by_msg_id(
     pool: &sqlx::Pool<sqlx::Sqlite>,
     msg_id: i64,
 ) -> Result<Option<String>, String> {
-    let result = sqlx::query_scalar::<_, String>(
-        "SELECT uri FROM persisted_uris WHERE msg_id = ?"
-    )
-    .bind(msg_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("通过 msg_id 查询 URI 失败: {}", e))?;
+    let result = sqlx::query_scalar::<_, String>("SELECT uri FROM persisted_uris WHERE msg_id = ?")
+        .bind(msg_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| format!("通过 msg_id 查询 URI 失败: {}", e))?;
     Ok(result)
 }
 

@@ -115,28 +115,35 @@ fn main() {
             // 先初始化 DB，再创建托盘（托盘菜单需要读 DB）
             let db_dir = cli_db_path.or_else(|| {
                 let cfg = lanchat::config_file::read_config();
-                cfg.db_path
-                    .as_ref()
-                    .map(|p| lanchat::config_file::resolve_db_dir(p).to_string_lossy().to_string())
+                cfg.db_path.as_ref().map(|p| {
+                    lanchat::config_file::resolve_db_dir(p)
+                        .to_string_lossy()
+                        .to_string()
+                })
             });
 
             let pool = tauri::async_runtime::block_on(async {
                 if let Some(dir) = db_dir {
-                    lanchat::db::init_db_standalone(Some(std::path::PathBuf::from(dir))).await.expect("DB error")
+                    lanchat::db::init_db_standalone(Some(std::path::PathBuf::from(dir)))
+                        .await
+                        .expect("DB error")
                 } else {
                     db::init_db(&handle).await.expect("DB error")
                 }
             });
 
             let my_name = tauri::async_runtime::block_on(async {
-                db::get_username(&pool).await.unwrap_or_else(|_| "Unknown".into())
+                db::get_username(&pool)
+                    .await
+                    .unwrap_or_else(|_| "Unknown".into())
             });
 
             let my_id = tauri::async_runtime::block_on(async {
                 db::get_user_id(&pool).await.expect("无法获取或生成用户 ID")
             });
 
-            let port: u16 = cli_port.unwrap_or_else(|| lanchat::config_file::get_port_from_config().unwrap_or(8888));
+            let port: u16 = cli_port
+                .unwrap_or_else(|| lanchat::config_file::get_port_from_config().unwrap_or(8888));
 
             let notif_enabled = tauri::async_runtime::block_on(async {
                 lanchat::db::get_notifications_enabled(&pool).await
@@ -150,7 +157,15 @@ fn main() {
 
             // 读取语言设置用于托盘菜单
             let tray_lang = lanchat::config_file::get_lang_from_config()
-                .or_else(|| std::env::var("LANG").ok().map(|l| if l.starts_with("zh") { "zh".to_string() } else { "en".to_string() }))
+                .or_else(|| {
+                    std::env::var("LANG").ok().map(|l| {
+                        if l.starts_with("zh") {
+                            "zh".to_string()
+                        } else {
+                            "en".to_string()
+                        }
+                    })
+                })
                 .unwrap_or_else(|| "zh".to_string());
             let (show_text, notif_text, quit_text) = if tray_lang == "en" {
                 ("Show Window", "Enable Notifications", "Quit")
@@ -161,10 +176,16 @@ fn main() {
             // 创建托盘菜单（现在 DB 已就绪）
             let show_item = MenuItem::with_id(app, "show", show_text, true, None::<&str>)?;
             let toggle_notif = tauri::menu::CheckMenuItem::with_id(
-                app, "toggle_notif", notif_text, true, notif_enabled, None::<&str>,
+                app,
+                "toggle_notif",
+                notif_text,
+                true,
+                notif_enabled,
+                None::<&str>,
             )?;
             let toggle_notif_clone = toggle_notif.clone();
-            let notif_enabled_atomic = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(notif_enabled));
+            let notif_enabled_atomic =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(notif_enabled));
             let quit_item = MenuItem::with_id(app, "quit", quit_text, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &toggle_notif, &quit_item])?;
 
@@ -190,7 +211,8 @@ fn main() {
                         let _ = app.emit("open-latest-unread", ());
                     }
                     "toggle_notif" => {
-                        let current = notif_enabled_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                        let current =
+                            notif_enabled_atomic.load(std::sync::atomic::Ordering::Relaxed);
                         let new_state = !current;
                         notif_enabled_atomic.store(new_state, std::sync::atomic::Ordering::Relaxed);
                         let _ = toggle_notif_clone.set_checked(new_state);
@@ -256,7 +278,12 @@ fn main() {
                 tokio::spawn(async move {
                     println!("[Main] 开启监听线程...");
                     lanchat::network::discovery::start_listening(
-                        port, id1, name1, Some(h1), peer_manager_clone, pool_for_discovery,
+                        port,
+                        id1,
+                        name1,
+                        Some(h1),
+                        peer_manager_clone,
+                        pool_for_discovery,
                     )
                     .await;
                 });
@@ -274,7 +301,11 @@ fn main() {
                 tokio::spawn(async move {
                     println!("[Main] 启动 HTTP 服务器在端口 {}...", port);
                     lanchat::web_server::start_server(
-                        port, port, pool_clone, peer_manager_clone, Some(handle_clone),
+                        port,
+                        port,
+                        pool_clone,
+                        peer_manager_clone,
+                        Some(handle_clone),
                     )
                     .await;
                 });
