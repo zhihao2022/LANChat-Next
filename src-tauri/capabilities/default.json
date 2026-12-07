@@ -14,9 +14,6 @@
     "fs:allow-remove",
     "fs:allow-stat",
     "dialog:default",
-    "sql:default",
-    "log:default",
-    "shell:default",
     "allow-show-notification",
     "allow-clear-notification",
     "allow-get-notifications-enabled",
@@ -58,7 +55,9 @@
       "identifier": "fs:scope",
       "allow": [
         { "path": "$TEMP/**" },
-        { "path": "**" }
+        { "path": "$DOWNLOAD/**" },
+        { "path": "$APPDATA/**" },
+        { "path": "$APPLOCALDATA/**" }
       ]
     }
   ]

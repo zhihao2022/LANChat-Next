@@ -21,7 +21,7 @@ required-features = ["web"]
 
 [features]
 default = ["desktop"]
-desktop = ["tauri", "tauri-plugin-shell", "tauri-plugin-fs", "tauri-plugin-dialog", "tauri-plugin-sql", "tauri-plugin-log", "tauri-plugin-single-instance", "tauri-plugin-opener", "tauri-build", "sysinfo", "clipboard-rs", "wl-clipboard-rs"]
+desktop = ["tauri", "tauri-plugin-fs", "tauri-plugin-dialog", "tauri-plugin-log", "tauri-plugin-single-instance", "tauri-plugin-opener", "tauri-build", "sysinfo", "clipboard-rs", "wl-clipboard-rs"]
 web = ["sysinfo"]
 
 [build-dependencies]
@@ -32,9 +32,7 @@ tauri-build = { version = "2.0", features = [], optional = true }
 tauri = { version = "2.0", features = ["protocol-asset"], optional = true }
 tauri-plugin-fs = { version = "2.0", optional = true }
 tauri-plugin-dialog = { version = "2.0", optional = true }
-tauri-plugin-sql = { version = "2.0", features = ["sqlite"], optional = true }
 tauri-plugin-log = { version = "2.0", optional = true }
-tauri-plugin-shell = { version = "2.0", optional = true }
 log = "0.4"
 # 数据库 - 两端都需要
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
@@ -83,8 +81,9 @@ ndk-context = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 wl-clipboard-rs = { version = "0.9", optional = true }
 
-# macOS 和 Android 需要通知插件
-[target.'cfg(any(target_os = "macos", target_os = "android"))'.dependencies]
+# Windows / macOS / Android 使用通知插件（原生 Toast / UNUserNotification / NotificationManager）
+# Linux 仍用 notify-send（不依赖额外 crate，且参数以 argv 传递无注入面）
+[target.'cfg(any(windows, target_os = "macos", target_os = "android"))'.dependencies]
 tauri-plugin-notification = "2.0"
 
 

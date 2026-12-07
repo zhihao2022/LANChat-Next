@@ -313,9 +313,15 @@ function syncShareUserList(sharedFiles) {
     const li = document.createElement("li");
     li.dataset.id = id;
     if (isOffline) li.classList.add("offline");
-    li.innerHTML = isOffline
-      ? `${name} <span class="offline-tag">(离线)</span>`
-      : name;
+    // 安全：name 来自对端广播，必须按文本渲染。
+    li.appendChild(document.createTextNode(name));
+    if (isOffline) {
+      const tag = document.createElement("span");
+      tag.className = "offline-tag";
+      tag.textContent = "(离线)";
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(tag);
+    }
     li.onclick = () => handleShareToUser(id, name, addr, sharedFiles);
     userList.appendChild(li);
   });

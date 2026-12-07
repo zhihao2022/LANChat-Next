@@ -110,11 +110,19 @@ async function addUserToList(id, name, addr, isOffline = false) {
   li.dataset.id = id;
   li.dataset.name = name;
   li.dataset.addr = addr;
-  li.innerHTML = `
-        <span class="user-name">${name}</span>
-        <span class="user-addr">${addr}</span>
-        <span class="user-status">${isOffline ? "offline" : ""}</span>
-    `;
+  // 安全：name/addr 来自网络（对端可完全控制），必须按文本渲染。
+  const nameSpan = document.createElement("span");
+  nameSpan.className = "user-name";
+  nameSpan.textContent = name;
+  const addrSpan = document.createElement("span");
+  addrSpan.className = "user-addr";
+  addrSpan.textContent = addr;
+  const statusSpan = document.createElement("span");
+  statusSpan.className = "user-status";
+  statusSpan.textContent = isOffline ? "offline" : "";
+  li.appendChild(nameSpan);
+  li.appendChild(addrSpan);
+  li.appendChild(statusSpan);
 
   if (isOffline) {
     li.classList.add("offline");
@@ -2385,7 +2393,16 @@ function initAddPeer() {
     for (const peer of peers) {
       const item = document.createElement("div");
       item.className = "custom-peer-item";
-      item.innerHTML = `<span class="peer-addr">${peer}</span><button class="peer-remove-btn" data-peer="${peer}">✕</button>`;
+      // 安全：peer 为手工添加的地址字符串，仍按文本渲染，不进 HTML。
+      const addrSpan = document.createElement("span");
+      addrSpan.className = "peer-addr";
+      addrSpan.textContent = peer;
+      const removeBtn = document.createElement("button");
+      removeBtn.className = "peer-remove-btn";
+      removeBtn.dataset.peer = peer;
+      removeBtn.textContent = "✕";
+      item.appendChild(addrSpan);
+      item.appendChild(removeBtn);
       item.querySelector(".peer-remove-btn").addEventListener("click", async (e) => {
         const p = e.target.dataset.peer;
         try {
@@ -2764,12 +2781,18 @@ async function loadThemeList() {
 
     const isSelected = theme.name === currentTheme;
 
-    themeItem.innerHTML = `
-            <input type="radio" id="theme-${theme.name}" name="theme" value="${theme.name}" ${
-      isSelected ? "checked" : ""
-    }>
-            <label for="theme-${theme.name}">${theme.display_name}${theme.is_custom ? " (custom)" : ""}</label>
-        `;
+    // 安全：主题名来自本地主题目录文件名，可能含特殊字符，改用 DOM API 构建。
+    const radioInput = document.createElement("input");
+    radioInput.type = "radio";
+    radioInput.id = `theme-${theme.name}`;
+    radioInput.name = "theme";
+    radioInput.value = theme.name;
+    radioInput.checked = isSelected;
+    const label = document.createElement("label");
+    label.htmlFor = `theme-${theme.name}`;
+    label.textContent = `${theme.display_name}${theme.is_custom ? " (custom)" : ""}`;
+    themeItem.appendChild(radioInput);
+    themeItem.appendChild(label);
 
     if (isSelected) {
       themeItem.classList.add("active");
@@ -3471,15 +3494,26 @@ function showConfirm(message, onOk) {
   const overlay = document.createElement("div");
   overlay.className = "confirm-dialog-overlay";
 
-  overlay.innerHTML = `
-        <div class="confirm-dialog-content">
-            <p>${message}</p>
-            <div class="confirm-button-group">
-                <button class="confirm-btn-ok" id="confirm-ok">确定</button>
-                <button class="confirm-btn-cancel" id="confirm-cancel">取消</button>
-            </div>
-        </div>
-    `;
+  // 安全：message 可能包含对端可控的用户名，按文本插入。
+  const content = document.createElement("div");
+  content.className = "confirm-dialog-content";
+  const msgP = document.createElement("p");
+  msgP.textContent = message;
+  const btnGroup = document.createElement("div");
+  btnGroup.className = "confirm-button-group";
+  const okBtn = document.createElement("button");
+  okBtn.className = "confirm-btn-ok";
+  okBtn.id = "confirm-ok";
+  okBtn.textContent = "确定";
+  const cancelBtn = document.createElement("button");
+  cancelBtn.className = "confirm-btn-cancel";
+  cancelBtn.id = "confirm-cancel";
+  cancelBtn.textContent = "取消";
+  btnGroup.appendChild(okBtn);
+  btnGroup.appendChild(cancelBtn);
+  content.appendChild(msgP);
+  content.appendChild(btnGroup);
+  overlay.appendChild(content);
 
   document.body.appendChild(overlay);
 
@@ -3507,7 +3541,11 @@ function showConfirm(message, onOk) {
 // ==========================================
 async function showUserActionDialog(peerId, userName) {
   // 1. 判断是否离线(通过检查左侧列表中是否有 offline 灰显类名)
-  const userLi = document.querySelector(`#user-list li[data-id="${peerId}"]`);
+  // 安全：peerId 来自 dataset，直接拼进选择器可被注入，改为遍历比对。
+  let userLi = null;
+  document.querySelectorAll("#user-list li").forEach((el) => {
+    if (el.dataset.id === peerId) userLi = el;
+  });
   const isOffline = userLi ? userLi.classList.contains("offline") : true;
 
   // 2. 检测是否有聊天记录
@@ -3547,12 +3585,18 @@ async function showUserActionDialog(peerId, userName) {
   buttonsHtml +=
     `<button id="mgmt-cancel-btn" class="btn-cancel-custom">取消</button>`;
 
-  panel.innerHTML = `
-        <h2>管理 ${userName}</h2>
-        <div style="display: flex; flex-direction: column; gap: 15px; margin-top: 20px;">
-            ${buttonsHtml}
-        </div>
-    `;
+  // 安全：userName 来自对端广播，标题必须按文本渲染；
+  // 按钮为内部固定文案，保留 HTML 但只拼静态字符串。
+  const title = document.createElement("h2");
+  title.textContent = `管理 ${userName}`;
+  const btnBox = document.createElement("div");
+  btnBox.style.display = "flex";
+  btnBox.style.flexDirection = "column";
+  btnBox.style.gap = "15px";
+  btnBox.style.marginTop = "20px";
+  btnBox.innerHTML = buttonsHtml;
+  panel.appendChild(title);
+  panel.appendChild(btnBox);
 
   document.body.appendChild(panel);
 
@@ -3572,9 +3616,10 @@ async function showUserActionDialog(peerId, userName) {
 
           await apiDeleteUserComplete(peerId);
 
-          const el = document.querySelector(
-            `#user-list li[data-id="${peerId}"]`,
-          );
+          let el = null;
+          document.querySelectorAll("#user-list li").forEach((item) => {
+            if (item.dataset.id === peerId) el = item;
+          });
           if (el) el.remove();
 
           sortUserList();

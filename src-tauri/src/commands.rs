@@ -1906,41 +1906,10 @@ pub fn show_notification(
     body: String,
     #[allow(unused_variables)] from_id: String,
 ) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     {
-        // Windows 使用 PowerShell（不依赖 Start Menu 注册）
-        let safe_title = title.replace('\'', "''");
-        let safe_body = body.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(5000, '{safe_title}', '{safe_body}', [System.Windows.Forms.ToolTipIcon]::None)"
-        );
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // Linux 用 notify-send
-        let _ = std::process::Command::new("notify-send")
-            .arg(&title)
-            .arg(&body)
-            .spawn();
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "android"))]
-    {
-        // macOS / Android 通过 notification plugin，按 from_id 折叠
+        // 安全：不再调用 PowerShell（-ExecutionPolicy Bypass 会被 EDR 视为可疑行为，
+        // 且字符串拼接存在命令注入面）。统一走 tauri-plugin-notification。
         use tauri_plugin_notification::NotificationExt;
         let app = _app;
         let mut builder = app.notification().builder().title(&title).body(&body);
@@ -1950,12 +1919,21 @@ pub fn show_notification(
         }
         let _ = builder.show();
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 用 notify-send，参数以 argv 方式传入，不经过 shell，无注入面。
+        let _ = std::process::Command::new("notify-send")
+            .arg(&title)
+            .arg(&body)
+            .spawn();
+    }
 }
 
 /// 清除某个用户的所有通知（按 from_id）
 #[tauri::command]
 pub fn clear_notification(_app: tauri::AppHandle, #[allow(unused_variables)] from_id: String) {
-    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[cfg(target_os = "android")]
     {
         if from_id.is_empty() {
             return;
@@ -1964,7 +1942,8 @@ pub fn clear_notification(_app: tauri::AppHandle, #[allow(unused_variables)] fro
         let notif_id = get_notification_id(&from_id);
         let _ = _app.notification().cancel(vec![notif_id]);
     }
-    // Windows/Linux 没有统一的系统通知栏管理，不做处理
+    // Windows / macOS / Linux：系统通知栏没有可撤回的句柄，不做处理。
+    // 桌面端 tauri-plugin-notification 也不提供 cancel（仅移动端有）。
 }
 
 // ═══════════════════════════════════════════════════════════════

@@ -28,13 +28,12 @@ pub fn run() {
     use std::sync::Arc;
     use tauri::Manager;
 
+    // 安全：前端从未使用 tauri-plugin-sql / shell，故不注册（能力清单中对应权限也已移除）。
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_sql::Builder::default().build());
+        .plugin(tauri_plugin_dialog::init());
 
-    #[cfg(any(target_os = "macos", target_os = "android"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_notification::init());
 
     builder

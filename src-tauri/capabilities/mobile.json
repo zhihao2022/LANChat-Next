@@ -17,7 +17,6 @@
     "fs:allow-write-file",
     "fs:allow-remove",
     "dialog:default",
-    "sql:default",
     "log:default",
     "notification:default",
     "allow-request-permission-on-android",
