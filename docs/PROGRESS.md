@@ -1,11 +1,11 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-08（S8 完成）。
+> 最后更新：2026-12-08（S9 收尾完成，本地可用版本已就绪）。
 
 ## 当前阶段
 
-**阶段：S8 已完成，下一步 S9（构建/CI/发布准备收尾）。**
+**阶段：S0–S9 全部完成。本地开发/验证版本可用；公开发布仍被 LICENSE 版权人、代码签名、CI 首次联网构建三项人工事项阻断（不影响本地使用）。**
 
 ## 计划总览（可自主调整顺序）
 
@@ -20,10 +20,11 @@
 | S6 | TLS（rustls mTLS + 指纹 pinning + HTTPS/WSS） | 已完成（ab15ef6） |
 | S7 | 文件传输授权绑定 | 已完成（3bd4918） |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 已完成（710b248） |
-| S9 | 构建、CI、发布准备 | 大部分完成（BUILD.md / LICENSE_STATUS.md / workflows / Android 签名口令改环境变量已备；未发布，待 LICENSE 版权人确认） |
+| S9 | 构建、CI、发布准备 | 已完成（build.yml/release.yml/android.yml 三平台矩阵+SBOM+SHA-256、RELEASE_VERIFICATION.md、登录口令入口修复+回归测试；未发布，待 LICENSE 版权人确认） |
 
 ## 已完成
 
+- **S9（收尾，本会话）**：`build.yml` / `release.yml` 三平台矩阵（Win x64+ARM64 NSIS+MSI、Linux deb+rpm）加入 CycloneDX SBOM（`cargo-cyclonedx`）与 SHA-256 校验和；新建 `android.yml`（独立 job、`continue-on-error: true`、keystore 走 secret、sign-apk.sh 从环境变量读口令，已修复 secrets 不能在 step `if` 直接引用的问题）；新建 `docs/RELEASE_VERIFICATION.md`（发布前阻断项 + Windows ARM64 真机 11 项 + x64/Linux/Android 验证 + 产物完整性）。**修复 `/api/login` 口令校验死代码**（`web_server.rs:328` 原 `expected.is_empty() || !constant_time_eq(expected, "")` 恒为真导致口令永不校验），抽出纯函数 `is_password_authorized`（回环免登录、远程须配置非空口令并恒定时间匹配），加回归测试 `login_password_is_enforced_for_remote_access`。测试 **111 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。ARM64 NSIS 重编通过（2.87 MiB，PE Machine=0xAA64）；x64 目标因本机网络凭据受限无法 rustup 安装，留给 CI；MSI 重建因 Windows Installer 服务不可达失败（此前会话已成功产出，环境性）。
 - **S8（710b248，本会话）**：`peers.rs` 新增 3-strike 心跳容错（HEARTBEAT_PERIOD=2s / MISSED_LIMIT=3 / OFFLINE_TIMEOUT=6s，`missed_beats` 不序列化给前端，`mark_heartbeat` 清零，`tick_heartbeats` 每 2s 累加、静默≥6s 才离线）；`network/discovery.rs` 新增 `broadcast_backoff`（0→0/1→250ms/2→500ms/3→1s/≥4→2s）、`announce_delay`（只提前不延后）、按子网定向广播 + 组播 + 热点兜底、首次立即失败退避重试，桌面/Web 已是一套通用 `start_listening`（2s ticker 调 `tick_heartbeats`、离线写 DB 后移除内存 peer），心跳验签 + TOFU + 地址策略 + TLS pin 后再 `mark_heartbeat`（抖动不误判掉线）；`db.rs` 加 WAL + busy_timeout=5000 + `user_version` 版本化迁移（幂等，保留 v0.1.5 历史消息，2 单测）；新建 `file_integrity.rs`（流式 SHA-256 校验 / `cleanup_downloading_files`，5 单测），`web_server.rs` 文件传输原子写（drop writer→校验→Windows 先删旧文件再 rename）、断点续传（服务端回报 received、客户端 seek 重发）、`*.downloading` 启动清理（覆盖桌面/Web 双入口）。测试 **110 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
 - **S7（3bd4918，本会话）**：`tls_proxy.rs` 在 mTLS 握手后从叶证书派生可信 DID 并以请求头 `x-lanchat-peer-did` 注入（剥掉客户端自带同名头，防伪造）；新增 `file_auth.rs`（`did_from_headers` / `authorize` / `claim_once` / 每 peer 10s/30 次限速 / 幂等去重），`db.rs` 新增 `get_sender_file_by_msg_id_for_peer`（按 receiver_id 过滤）。`start_send_http` 删除 `receiver_addr` 入参，目标地址改从已认证 peer 记录查，文件记录要求 `receiver_id == 已认证 DID`（枚举他人 msg_id → 403），加信任表/限速/幂等门禁；`upload_file_http` 发送者身份改取可信 DID（不再信任 multipart 的 `peer_id`），加撤销/换钥门禁；WS `file_request` 校验 `from_id` 合法格式 + 幂等 + 文件归属 receiver_id。新增 DID 头门禁回归测试（缺失/空/伪造/非法格式拒绝）。测试 **96 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
 - **S6（ab15ef6，本会话）**：新增 `tls.rs`（rustls 0.23 全平台，SPKI SHA256=base32 指纹 pin 表；自定义 `PeerServerVerifier` 握手期比对 leaf 证书 SPKI 与已学 pin，不符即拒、拒绝中间证书链；`PeerClientVerifier` 强制 mTLS，只接受 SAN 带 `lanchat://` 的 Ed25519 叶证书；握手签名 `verify_strict`；`make_server_config`/`make_client_config` 统一 ALPN `lanchat/2`）；新增 `tls_proxy.rs`（`0.0.0.0:port+1` 终止 mTLS 后转发到内部 `127.0.0.1:port+2` 的对等面 axum）。三入口统一心跳/广播端口为 `port+1`（与 mTLS 入口同号）。`messaging.rs` / `commands.rs` / `web_server.rs` 全部 `ws://`→`wss_connect`、`http://`→`https_client_for/https_url`，删除明文 TCP 回退路径；控制面只绑回环。9 项 tls 单测（含 MITM 证书不一致被拒、非 lanchat 证书被拒、中间证书链被拒）。测试 **89 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
@@ -83,8 +84,8 @@
 - 构建：`cd src-tauri && cargo build --release --bin lanchat --features desktop`
 - Web：`cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features`
 - ARM64：`cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
-- 质量门禁现况：fmt 干净 / clippy 干净 / test 110 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
-- **下一步恢复点**：S9 收尾 —— `docs/DEVELOPMENT_PLAN.md` S9 段剩余项（发布前 SHA-256/SBOM 清单、真机功能验证清单）；workflows（build.yml/release.yml）、BUILD.md、LICENSE_STATUS.md、sign-apk.sh 均已备。公开发布前须重跑 `cargo audit`（S6 改了 `Cargo.toml`：x509-parser 提为正式依赖、reqwest 切 rustls-tls），并确认 LICENSE 版权人。
+- 质量门禁现况：fmt 干净 / clippy 干净（desktop + web 双配置）/ test 111 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
+- **下一步恢复点**：本地开发已完备，仅剩公开分发前的人工事项（见 docs/RELEASE_VERIFICATION.md 与 release.yml 顶部）：① 确认 LICENSE 版权人并补 LICENSE 文件；② 重跑 `cargo audit`（S6 改了 Cargo.toml：x509-parser 提为正式依赖、reqwest 切 rustls-tls）；③ 配置 CI secret（ANDROID_KEYSTORE_B64/ANDROID_STOREPASS/ANDROID_KEYPASS/ANDROID_KEY_ALIAS）并首次在 GitHub Actions 上跑通 Win x64 / Linux / Android 交叉构建；④ Windows 代码签名证书（SmartScreen）。上述均不影响本地构建与使用。
 - **已知限制（web 模式）**：浏览器无法提供 mTLS 客户端证书，`src/js/api.js` 中 `http://` 直连 peer 口（api.js:528/582/998/1011）在 S6 后不可用；桌面端走 Tauri IPC/WS 后端 HTTPS 路径正常。`apiRequestFile`（api.js:1008）当前无调用点。
 
 ## 开放决策（来自 AGENTS.md / DEVELOPMENT_PLAN.md）
@@ -101,3 +102,4 @@
 - 2026-12-08：更新至 S6 完成（本会话），记录测试 89 passed / fmt+clippy 干净（双配置）、S7 恢复点。
 - 2026-12-08：更新至 S7 完成（3bd4918），记录测试 96 passed / fmt+clippy 干净（双配置）、S8 恢复点与 web 模式 mTLS 限制。
 - 2026-12-08：更新至 S8 完成（710b248），记录测试 110 passed / fmt+clippy 干净（双配置）、S9 恢复点。
+- 2026-12-08：更新至 S9 收尾完成（6db3512），记录测试 111 passed / fmt+clippy 干净（双配置）、CI 三平台矩阵 + SBOM + SHA-256、Android 工作流、登录口令入口修复；本地版本可用，公开分发待人工事项。

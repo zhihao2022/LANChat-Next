@@ -314,6 +314,21 @@ async fn ui_auth_middleware(
     next.run(request).await
 }
 
+/// 判定登录口令是否通过。拆成纯函数便于回归测试。
+///
+/// 规则：本机回环无需口令；远程须显式开启 LAN 访问（调用方保证）且
+/// 配置了非空口令并恒定时间比对通过。
+fn is_password_authorized(
+    ip: std::net::IpAddr,
+    expected_password: &str,
+    supplied_password: &str,
+) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    !expected_password.is_empty() && auth::constant_time_eq(supplied_password, expected_password)
+}
+
 /// 显式开启 LAN Web 访问时的登录端点：口令正确则下发会话 Cookie。
 async fn login_http(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -325,19 +340,18 @@ async fn login_http(
         return StatusCode::FORBIDDEN.into_response();
     }
     let expected = std::env::var("LANCHAT_WEB_PASSWORD").unwrap_or_default();
-    if expected.is_empty() || !auth::constant_time_eq(expected.as_str(), "") {
-        // 未设置口令时，本机回环也直接下发（本地浏览器访问 UI）。
-        if !addr.ip().is_loopback() {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let supplied = payload
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if is_password_authorized(addr.ip(), &expected, supplied) {
+        // 本机回环直接放行；远程须显式开启 LAN 访问且口令匹配。
+    } else if expected.is_empty() {
+        // 未配置口令：远程无法登录（本机回环已在上一步放行）。
+        return StatusCode::FORBIDDEN.into_response();
     } else {
-        let supplied = payload
-            .get("password")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !auth::constant_time_eq(supplied, &expected) {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
+        // 配置了口令但口令不匹配（仅远程可达此分支）。
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut resp = StatusCode::OK.into_response();
     set_session_cookie(resp.headers_mut(), &state.session_token);
@@ -3873,6 +3887,29 @@ mod tests {
         // 显式开启 LAN Web + 正确令牌 → 放行；错令牌 → 拒绝
         assert!(is_ui_authorized(lan_ip, true, session, session));
         assert!(!is_ui_authorized(lan_ip, true, "wrong-token", session));
+    }
+
+    /// S9 回归：登录口令必须在真实入口生效，回环免登录、远程须口令匹配。
+    #[test]
+    fn login_password_is_enforced_for_remote_access() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let expected = "secret123";
+
+        // 本机回环：无论口令如何都放行（Cookie 由 GET / 下发）。
+        assert!(is_password_authorized(loopback, expected, ""));
+        assert!(is_password_authorized(loopback, expected, "wrong"));
+        assert!(is_password_authorized(loopback, "", ""));
+
+        // 远程 + 未配置口令：拒绝。
+        assert!(!is_password_authorized(lan_ip, "", ""));
+        assert!(!is_password_authorized(lan_ip, "", "anything"));
+
+        // 远程 + 配置口令：只有匹配才放行；错误/空/大小写差异都拒绝。
+        assert!(is_password_authorized(lan_ip, expected, "secret123"));
+        assert!(!is_password_authorized(lan_ip, expected, ""));
+        assert!(!is_password_authorized(lan_ip, expected, "wrong"));
+        assert!(!is_password_authorized(lan_ip, expected, "Secret123"));
     }
 
     /// S5 回归：跨站 WS 的 Origin 必须与 Host 完全一致；同源/无 Origin 放行。

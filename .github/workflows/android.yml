@@ -1,0 +1,142 @@
+# LANChat —— Android 构建（独立工作流，非主矩阵阻断项）
+#
+# 与 build.yml/release.yml 分开的理由：
+#   - 需要 Android SDK + NDK + JDK 17 + aarch64-linux-android Rust 目标，环境与桌面差异大；
+#   - 签名 keystore 必须走 secret，一旦泄漏无法撤回；
+#   - 本机（Windows ARM64）无法验证 Android 构建，CI 上是首次跑通。
+# 因此本 job 标 continue-on-error: true：只作为"能编过"的信号，不阻断 Windows/Linux 主发布。
+#
+# 触发：workflow_dispatch 或 v* tag。发布正式 APK 前须确认 LICENSE 版权人（见 release.yml 顶部）。
+# 所需 secret（在仓库 Settings → Secrets → Actions 配置）：
+#   ANDROID_KEYSTORE_B64  base64 编码的 release keystore（不要提交 .keystore 文件）
+#   ANDROID_STOREPASS     keystore 口令
+#   ANDROID_KEYPASS       key 口令
+#   ANDROID_KEY_ALIAS     key 别名（可选，默认 lanchat）
+
+name: Android Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+# 注意：secrets 不能直接在 step 的 if 中引用，因此把 keystore secret 提升到 job 级 env，
+# 让 "Decode / Sign" 步骤的 `if: env.ANDROID_KEYSTORE_B64 != ''` 生效。
+# 未配置 secret 时两步骤自动跳过，产出未签名 APK（仅作"能编过"信号）。
+
+jobs:
+  android:
+    name: android (aarch64 APK)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+      LANCHAT_STOREPASS: ${{ secrets.ANDROID_STOREPASS }}
+      LANCHAT_KEYPASS: ${{ secrets.ANDROID_KEYPASS }}
+      LANCHAT_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'lanchat' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        # Tauri Android 需要 NDK；版本需与项目 tauri 依赖匹配（随官方模板走 26.x）
+        run: sdkmanager "ndk;26.1.10909125" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-aarch64
+
+      - name: Init Tauri Android project (if missing)
+        working-directory: src-tauri
+        run: |
+          if [ ! -d gen/android ]; then
+            cargo tauri android init
+          fi
+
+      - name: Build Android APK (aarch64)
+        working-directory: src-tauri
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+        run: cargo tauri android build --target aarch64
+
+      - name: Decode signing keystore
+        if: env.ANDROID_KEYSTORE_B64 != ''
+        run: echo "$ANDROID_KEYSTORE_B64" | base64 -d > lanchat-release.keystore
+
+      - name: Sign APK
+        if: env.ANDROID_KEYSTORE_B64 != ''
+        env:
+          LANCHAT_KEYSTORE: lanchat-release.keystore
+        run: bash sign-apk.sh
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -f lanchat-aarch64.apk ]; then
+            cp -v lanchat-aarch64.apk dist/
+          else
+            cp -v src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk dist/ 2>/dev/null || true
+          fi
+          ls -l dist
+
+      - name: Generate SBOM (CycloneDX JSON)
+        working-directory: src-tauri
+        run: cargo install cargo-cyclonedx --locked && cargo cyclonedx --format json --output "../dist/bom-android.json"
+
+      - name: Generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | sort | xargs -r sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanchat-android
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 14
+
+# ---------------------------------------------------------------------------
+# 维护者备忘
+#
+# 1. 首次运行大概率需要调整：
+#    - NDK 版本（Android NDK 26.1.10909125 与 tauri 依赖要对得上）；
+#    - Tauri Android 模板初始化后可能需要在 gen/android 里确认 applicationId、SDK 版本。
+# 2. 未配置 secret 时构建仍会产出未签名 APK（sign 步骤跳过），可作为"能编过"信号。
+# 3. 正式发布 APK 前须补齐 LICENSE 并确认版权人。
+# ---------------------------------------------------------------------------

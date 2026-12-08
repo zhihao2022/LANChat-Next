@@ -53,7 +53,7 @@ jobs:
           - id: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            bundles: deb
+            bundles: deb,rpm
 
     steps:
       - name: Checkout
@@ -75,6 +75,7 @@ jobs:
             libwayland-dev \
             pkg-config \
             build-essential \
+            rpm \
             curl wget file
 
       - name: Install Rust toolchain
@@ -99,10 +100,23 @@ jobs:
         if: steps.tauri_cli_prebuilt.outcome != 'success'
         run: cargo install tauri-cli --version "^2" --locked
 
+      # SBOM：每个平台生成 CycloneDX JSON，随产物计入 SHA256SUMS
+      - name: Install cargo-cyclonedx
+        id: cyclonedx_fast
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+
+      - name: "Install cargo-cyclonedx (cargo install fallback)"
+        if: steps.cyclonedx_fast.outcome != 'success'
+        run: cargo install cargo-cyclonedx --locked
+
       - name: Verify toolchain
         run: |
           rustc --version
           cargo tauri --version
+          cargo cyclonedx --version
 
       - name: Build desktop binary
         working-directory: src-tauri
@@ -117,10 +131,10 @@ jobs:
         working-directory: src-tauri
         run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      - name: Package Linux .deb
+      - name: Package Linux installers
         if: runner.os == 'Linux'
         working-directory: src-tauri
-        run: cargo tauri build --bundles deb
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Stage artifacts (Windows)
         if: runner.os == 'Windows'
@@ -139,10 +153,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp -v src-tauri/target/release/lanchat      dist/lanchat-linux-x64
-          cp -v src-tauri/target/release/lanchat-web  dist/lanchat-web-linux-x64
-          cp -v src-tauri/target/release/bundle/deb/*.deb dist/
+          cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat"     dist/lanchat-linux-x64
+          cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat-web" dist/lanchat-web-linux-x64
+          cp -v src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb dist/
+          cp -v src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm dist/
           ls -l dist
+
+      # SBOM：CycloneDX JSON，随产物计入全局 SHA256SUMS
+      - name: Generate SBOM (CycloneDX JSON)
+        working-directory: src-tauri
+        run: cargo cyclonedx --format json --output "../dist/bom-${{ matrix.id }}.json"
 
       - name: Generate SHA-256 checksums (Windows)
         if: runner.os == 'Windows'
@@ -243,8 +263,10 @@ jobs:
 # 1. 发布前检查清单（顺序不能颠倒）：
 #    a. 补齐 LICENSE 并确认版权人（docs/LICENSE_STATUS.md）—— 未解决前不要发布
 #    b. src-tauri/Cargo.toml 与 src-tauri/tauri.conf.json 两处 version 同步
-#    c. docs/PROGRESS.md 的修复状态（S0~S7 均已完成，S8/S9 进行中，见该文件）
+#    c. docs/PROGRESS.md 的修复状态（S0~S8 均已完成，S9 收尾中，见该文件）
 #    d. 本机跑一遍 `cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
+#    e. 核对 dist/SHA256SUMS.txt 与 bom-*.json（CycloneDX SBOM）齐全
+#    f. 真机验证清单见 docs/RELEASE_VERIFICATION.md
 #
 # 2. 所有产物都必须附 SHA-256；发布时在 Release 正文里贴出校验和，
 #    并给出校验方法：Windows `Get-FileHash -Algorithm SHA256 .\LANChat_x.y.z_arm64-setup.exe`

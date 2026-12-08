@@ -3,7 +3,8 @@
 # 覆盖目标（三个 job 共用一套步骤，差别只在 matrix）：
 #   - windows-x64   x86_64-pc-windows-msvc   NSIS(.exe) + MSI(.msi)
 #   - windows-arm64 aarch64-pc-windows-msvc  NSIS(.exe) + MSI(.msi)，在 x64 runner 上交叉编译
-#   - linux-x64     x86_64-unknown-linux-gnu .deb + 两个独立可执行文件
+#   - linux-x64     x86_64-unknown-linux-gnu .deb + .rpm + 两个独立可执行文件
+# Android 单独在 android.yml（需 SDK/NDK/JDK 与签名 secret）。
 #
 # 约定：
 #   - 前端无构建步骤。`src-tauri/tauri.conf.json` 里 `build.frontendDist = "../src"`，
@@ -53,7 +54,7 @@ jobs:
           - id: linux-x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            bundles: deb
+            bundles: deb,rpm
 
     steps:
       - name: Checkout
@@ -78,6 +79,7 @@ jobs:
             libwayland-dev \
             pkg-config \
             build-essential \
+            rpm \
             curl wget file
 
       # -------------------------------------------------------------- Rust ----
@@ -110,11 +112,26 @@ jobs:
         if: steps.tauri_cli_fast.outcome != 'success'
         run: cargo install tauri-cli --version "^2" --locked
 
+      # ------------------------------------------------------------- SBOM ----
+      # 每个平台生成 CycloneDX JSON 清单，随产物一起上传并计入 SHA256SUMS。
+      # taiki-e 的快速路径失败时回退到 cargo install（约 1-2 分钟）。
+      - name: Install cargo-cyclonedx
+        id: cyclonedx_fast
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+
+      - name: "Install cargo-cyclonedx (cargo install fallback)"
+        if: steps.cyclonedx_fast.outcome != 'success'
+        run: cargo install cargo-cyclonedx --locked
+
       - name: Verify toolchain
         run: |
           rustc --version
           cargo --version
           cargo tauri --version
+          cargo cyclonedx --version
 
       # ------------------------------------------------------------- 编译 ------
       # 桌面端 release 二进制（也是后面 bundler 的输入，不会重复编译）
@@ -138,10 +155,10 @@ jobs:
         working-directory: src-tauri
         run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      - name: Package Linux .deb
+      - name: Package Linux installers
         if: runner.os == 'Linux'
         working-directory: src-tauri
-        run: cargo tauri build --target ${{ matrix.target }} --bundles deb
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       # ----------------------------------------------------------- 收集产物 ----
       # 统一收集到仓库根的 dist/，便于算校验和与上传
@@ -165,7 +182,13 @@ jobs:
           cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat"     dist/lanchat-linux-x64
           cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat-web" dist/lanchat-web-linux-x64
           cp -v src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb dist/
+          cp -v src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm dist/
           ls -l dist
+
+      # ----------------------------------------------------------- SBOM -------
+      - name: Generate SBOM (CycloneDX JSON)
+        working-directory: src-tauri
+        run: cargo cyclonedx --format json --output "../dist/bom-${{ matrix.id }}.json"
 
       # ----------------------------------------------------------- 校验和 ------
       # 输出格式与 `sha256sum -c SHA256SUMS.txt` 兼容：小写十六进制 + 两空格 + 文件名
@@ -201,15 +224,10 @@ jobs:
           retention-days: 14
 
 # ---------------------------------------------------------------------------
-# 为什么没有 Android
+# Android 构建
 #
-# `cargo tauri android build --target aarch64` 额外需要：
-#   1. Android SDK + NDK（NDK 版本要与 tauri 依赖的 ndk 版本匹配）
-#   2. JDK 17+
-#   3. Rust 目标 aarch64-linux-android 及对应的 ar / linker
-#   4. 签名 keystore —— 必须走 GitHub secret（仓库里的 sign-apk.sh 从本地文件读密钥）
-# 产物是 .apk/.aab，与桌面端打包流程差异大；签名密钥一旦泄漏无法撤回。
-# 因此本轮省略，留到 docs/PROGRESS.md 的 S9 阶段。
-# 若要补上，建议单独建 android.yml 并给 job 标 `continue-on-error: true`，
-# 让它只作为"能编过"的信号，不阻断 Windows/Linux 主矩阵。
+# `cargo tauri android build --target aarch64` 额外需要 SDK/NDK/JDK17 与签名密钥，
+# 与桌面端打包流程差异大，故单独放在 android.yml，并给该 job 标
+# `continue-on-error: true`，只作为"能编过"的信号，不阻断 Windows/Linux 主矩阵。
+# 签名 keystore 走 secret（sign-apk.sh 从环境变量读口令，禁止硬编码）。
 # ---------------------------------------------------------------------------
