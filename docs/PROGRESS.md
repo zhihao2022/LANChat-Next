@@ -1,58 +1,87 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：见文件末尾「变更记录」。
+> 最后更新：2026-12-08（S4 完成）。
 
 ## 当前阶段
 
-**阶段：S1 路径与文件系统止血（进行中）**
+**阶段：S4 已完成，下一步 S5（控制面与对等面分离 + 认证授权）。**
 
 ## 计划总览（可自主调整顺序）
 
 | 步骤 | 内容 | 状态 |
 |---|---|---|
-| S1 | 路径穿越 / 任意文件读写 / 未授权外传 | 进行中 |
-| S2 | XSS、CSP、Tauri IPC 权限、移除 PowerShell | 待开始 |
-| S3 | Ed25519 身份基础设施 + 配对/撤销 | 待开始 |
-| S4 | 心跳验签、防重放、身份伪造防护 | 待开始 |
-| S5 | 控制面与对等面分离 + 认证 | 待开始 |
+| S0 | 质量门禁基线（fmt/clippy 清零、测试从 0 补起） | 已完成 |
+| S1 | 路径穿越 / 任意文件读写 / 未授权外传 | 已完成（dd4b0ef） |
+| S2 | XSS、CSP、Tauri IPC 权限、移除 PowerShell | 已完成（6fb8df1） |
+| S3 | Ed25519 身份基础设施 + TOFU 信任表 | 已完成（4dab07e、7dcbae2） |
+| S4 | 心跳 v2 验签、防重放、接入真实发现循环、移除明文回退 | 已完成（9cbd2fd、d22ba37） |
+| S5 | 控制面与对等面分离 + 认证授权 | 待开始 |
 | S6 | TLS（rustls mTLS + 指纹 pinning） | 待开始 |
 | S7 | 文件传输授权绑定 | 待开始 |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 待开始 |
-| S9 | 构建、CI、发布准备 | 待开始 |
+| S9 | 构建、CI、发布准备 | 部分完成（BUILD.md / LICENSE_STATUS.md / workflows 已备，未发布） |
 
 ## 已完成
 
-- 继承上一轮成果：`docs/P0_REVIEW.md`、`docs/DEVELOPMENT_PLAN.md`、`docs/DEVICE_AUTH_DESIGN.md`、`AGENTS.md`。
-- Windows ARM64 构建验证通过（NSIS + MSI）。
-- `src-tauri/Cargo.toml` 补 `protocol-asset` feature。
-- `Makefile` 新增 `windows-arm64` / `windows-arm64-msi` 目标。
-- 依赖公告全量核查（OSV，726 包 / ARM64 图 348 包）。
+- **S4（d22ba37，本会话）**：`discovery.rs` 合并桌面/Web 两套发现循环为单一 `handle_heartbeat`：验签（`heartbeat::parse_and_verify`）→ TOFU 写表（`trust::observe`，同 id 换钥/撤销直接拒）→ 地址采纳策略（已有连接忽略包内端口，防重放劫持）→ 入库 → 必要时应答（reply 标记被签名覆盖，不会对答风暴）。三入口（main.rs / lib.rs / server_main.rs）统一构造 `Arc<Identity>` 并注入；移除 v1 明文发现路径。修复 web feature 下 `resend_pending_messages` 缺参编译错误。`identity.rs` 抽出 `spki_sha256_of_public_key`；`trust.rs` 新增 `ObserveOutcome::trust_state/allows_connection`。新增 `#[allow(clippy::too_many_arguments)]` 于 `handle_heartbeat`。
+- **S4 前置（9cbd2fd）**：UDP 心跳 v2 签名报文与防重放（nonce 缓存、时间窗口、公钥与 device_id 绑定）。
+- **S3**：`identity.rs`（4dab07e，Ed25519 身份 + 自签证书 + SPKI 指纹一致性测试）、`trust.rs`（7dcbae2，TOFU 状态机 + 换钥即撤销）。
+- **S2**（6fb8df1）：收窄 Tauri 能力面与 CSP，移除 PowerShell 通知。
+- **S1**（dd4b0ef）：路径穿越、任意文件读写止血。
+- **S0**：`cargo fmt` 全仓格式化（b9d6a17）、`clippy --all-targets -- -D warnings` 清零（d32f4f0）。
+- 文档：README.md 重写（安全状态声明 + 来源致谢 + 许可证现状）、`docs/BUILD.md`、`docs/LICENSE_STATUS.md`、`docs/DEVELOPMENT_PLAN.md`（MPL-2.0 表述更正）、`.github/workflows/{build,release}.yml`（含发布阻断声明）。
+- Windows ARM64 构建验证通过（NSIS + MSI，早期会话）。
 
 ## 关键技术决策
 
-1. **允许与旧版协议不兼容**：不保留不安全接口，不做 v1 心跳兼容。
-2. **device_id = base32(SHA-256(SPKI DER))**，而非 Syncthing 的整张证书哈希。
-3. **禁止明文回退**：TLS 是唯一传输方式，不做 `ws://` 回退。
-4. **未知设备不自动信任**：TOFU 记录但需用户确认才能传文件。
+1. **允许与旧版协议不兼容**：不保留不安全接口，不做 v1 心跳兼容，直接拒绝 `LANChat v1`。
+2. **device_id = base32(SHA-256(SPKI DER))**，去 padding（52 位大写 base32），与 Syncthing 整证书哈希不同；重签证书不变、换密钥必变。
+3. **禁止明文回退**：TLS 是唯一传输方式，不做 `ws://` 回退（S6 落地）。
+4. **未知设备不自动信任**：TOFU 记录但需用户确认才能传文件；换公钥即 revoked 永久拒绝。
 5. **格式化单独提交**，不与业务改动混合。
+6. **认证模型**：每实例 Ed25519 身份 + TOFU + TLS 指纹 pinning（见 docs/DEVICE_AUTH_DESIGN.md），非开放项。
+7. **三入口共用发现实现**：桌面（`main.rs`/`lib.rs`）与 Web（`server_main.rs`）通过 feature gate 的 `app` 参数复用 `handle_heartbeat`，避免改一处漏一处。
 
-## 实际测试结果
+## 实际测试结果（真实执行）
 
-（本节只记录真实执行过的结果，不推测）
+- `cargo check --all-targets`（desktop）：通过。
+- `cargo check --no-default-features --features web --bin lanchat-web`：通过。
+- `cargo test`：**73 passed; 0 failed**（identity / trust / heartbeat / pathsafe 等模块回归用例）。
+- `cargo fmt --check`：干净。
+- `cargo clippy --all-targets -- -D warnings`：干净。
 
-## Git 提交记录
+## Git 提交记录（本轮会话之前 + 本轮）
 
-（待记录）
+- d22ba37 feat(security): S4 心跳 v2 接入真实发现循环，移除明文回退（本会话）
+- 9cbd2fd feat(heartbeat): UDP 心跳 v2 签名报文与防重放
+- 7dcbae2 feat(trust): TOFU 对端身份表与换钥即撤销状态机
+- 4dab07e feat(identity): 新增 Ed25519 设备身份与自签证书模块
+- 6fb8df1 fix(security): P0-1/P0-7 收窄 Tauri 能力面与 CSP，移除 PowerShell 通知
+- dd4b0ef fix(security): P0-2/P0-3 路径穿越与任意文件读写止血
+- d32f4f0 fix(clippy): 消除 clippy 19 条告警
+- b9d6a17 style: cargo fmt 全仓格式化
+- 48934bd chore: 补充 AGENTS.md 与开发文档，修复 ARM64 构建配置
+- origin/main = 95a645c（禁止 push）
 
 ## 恢复执行所需信息
 
 - 工作目录：`C:\Users\zhiha\Desktop\workspace\LANChat`
+- **重要环境坑**：`clang.exe` 在 `C:\Program Files\LLVM\bin\` 但不在 PATH，每条 cargo 命令前须 `$env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"`，否则 libsqlite3-sys 的 cc-rs 报 `failed to find tool "clang"`。
+- debug 构建需 `$env:CARGO_PROFILE_DEV_DEBUG = "0"`（否则 `cl` D8050 失败）。
 - 构建：`cd src-tauri && cargo build --release --bin lanchat --features desktop`
+- Web：`cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features`
 - ARM64：`cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
-- 本机 debug 构建需 `CARGO_PROFILE_DEV_DEBUG=0`（否则 `cl` D8050 失败）
-- 质量门禁基线：fmt 191 处 diff / clippy 19 告警 / test 0 用例
+- 质量门禁现况：fmt 干净 / clippy 干净 / test 73 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
+- **下一步恢复点**：S5 —— 控制面（Web/HTTP 管理接口）与对等面分离，所有 `/api/*`、`/ws`、文件请求接入认证授权（基于 S3 身份 + S4 TOFU + 设备 pinning）。先读 `docs/DEVELOPMENT_PLAN.md` S5 段与 `src-tauri/src/web_server.rs`（最大文件，改动前先读），找到路由注册处与当前无认证入口。
+
+## 开放决策（来自 AGENTS.md / DEVELOPMENT_PLAN.md）
+
+1. LICENSE 版权人未确认——`docs/LICENSE_STATUS.md` 已核查，**不得**代填 Copyright，公开发布阻断项，不影响本地开发。
+2. v1 心跳兼容——已决定不兼容（S4 已落实）。
+3. TLS 落地阶段——当前排 S6（P0 止血之后）。
 
 ## 变更记录
 
 - 2026-12-07：初始化本文档，开始 S1。
+- 2026-12-08：更新至 S4 完成（d22ba37），记录测试 73 passed / fmt+clippy 干净、三入口集成、环境坑与 S5 恢复点。
