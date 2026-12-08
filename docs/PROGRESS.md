@@ -1,11 +1,11 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-08（S6 完成）。
+> 最后更新：2026-12-08（S7 完成）。
 
 ## 当前阶段
 
-**阶段：S6 已完成，下一步 S7（文件传输授权绑定）。**
+**阶段：S7 已完成，下一步 S8（可靠性：发现/心跳/大文件/DB）。**
 
 ## 计划总览（可自主调整顺序）
 
@@ -18,12 +18,13 @@
 | S4 | 心跳 v2 验签、防重放、接入真实发现循环、移除明文回退 | 已完成（9cbd2fd、d22ba37） |
 | S5 | 控制面与对等面分离 + 认证授权 | 已完成（6c511f4） |
 | S6 | TLS（rustls mTLS + 指纹 pinning + HTTPS/WSS） | 已完成（ab15ef6） |
-| S7 | 文件传输授权绑定 | 待开始 |
+| S7 | 文件传输授权绑定 | 已完成（3bd4918） |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 待开始 |
 | S9 | 构建、CI、发布准备 | 部分完成（BUILD.md / LICENSE_STATUS.md / workflows 已备，未发布） |
 
 ## 已完成
 
+- **S7（3bd4918，本会话）**：`tls_proxy.rs` 在 mTLS 握手后从叶证书派生可信 DID 并以请求头 `x-lanchat-peer-did` 注入（剥掉客户端自带同名头，防伪造）；新增 `file_auth.rs`（`did_from_headers` / `authorize` / `claim_once` / 每 peer 10s/30 次限速 / 幂等去重），`db.rs` 新增 `get_sender_file_by_msg_id_for_peer`（按 receiver_id 过滤）。`start_send_http` 删除 `receiver_addr` 入参，目标地址改从已认证 peer 记录查，文件记录要求 `receiver_id == 已认证 DID`（枚举他人 msg_id → 403），加信任表/限速/幂等门禁；`upload_file_http` 发送者身份改取可信 DID（不再信任 multipart 的 `peer_id`），加撤销/换钥门禁；WS `file_request` 校验 `from_id` 合法格式 + 幂等 + 文件归属 receiver_id。新增 DID 头门禁回归测试（缺失/空/伪造/非法格式拒绝）。测试 **96 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
 - **S6（ab15ef6，本会话）**：新增 `tls.rs`（rustls 0.23 全平台，SPKI SHA256=base32 指纹 pin 表；自定义 `PeerServerVerifier` 握手期比对 leaf 证书 SPKI 与已学 pin，不符即拒、拒绝中间证书链；`PeerClientVerifier` 强制 mTLS，只接受 SAN 带 `lanchat://` 的 Ed25519 叶证书；握手签名 `verify_strict`；`make_server_config`/`make_client_config` 统一 ALPN `lanchat/2`）；新增 `tls_proxy.rs`（`0.0.0.0:port+1` 终止 mTLS 后转发到内部 `127.0.0.1:port+2` 的对等面 axum）。三入口统一心跳/广播端口为 `port+1`（与 mTLS 入口同号）。`messaging.rs` / `commands.rs` / `web_server.rs` 全部 `ws://`→`wss_connect`、`http://`→`https_client_for/https_url`，删除明文 TCP 回退路径；控制面只绑回环。9 项 tls 单测（含 MITM 证书不一致被拒、非 lanchat 证书被拒、中间证书链被拒）。测试 **89 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
 - **S5（6c511f4）**：`auth.rs` 新增 WS 签名认证帧（`build_ws_auth` / `verify_ws_auth` / `bind_identity` / 会话令牌 / 常量时间比较，4 单测）；`web_server.rs` 路由拆三段（public / UI / peer），UI 面 middleware 强制「回环或显式开启 LAN Web」+ 会话 Cookie（`HttpOnly; SameSite=Strict`），移除 CORS `Any`，`/api/login` 走口令下发 Cookie；WS 升级校验 `Origin` 必须与 `Host` 同源，首帧必须签名认证帧，业务帧 `from_id` 用已认证身份覆盖（防冒充）；`send_json_via_ws` 先发认证帧再发业务帧（进程级 `identity::global()` 单例，三入口启动注入）；补 3 项 S5 回归测试。测试 80 passed / fmt 干净 / clippy 干净（desktop + web 双配置 check 通过）。
 - **S4（d22ba37，本会话）**：`discovery.rs` 合并桌面/Web 两套发现循环为单一 `handle_heartbeat`：验签（`heartbeat::parse_and_verify`）→ TOFU 写表（`trust::observe`，同 id 换钥/撤销直接拒）→ 地址采纳策略（已有连接忽略包内端口，防重放劫持）→ 入库 → 必要时应答（reply 标记被签名覆盖，不会对答风暴）。三入口（main.rs / lib.rs / server_main.rs）统一构造 `Arc<Identity>` 并注入；移除 v1 明文发现路径。修复 web feature 下 `resend_pending_messages` 缺参编译错误。`identity.rs` 抽出 `spki_sha256_of_public_key`；`trust.rs` 新增 `ObserveOutcome::trust_state/allows_connection`。新增 `#[allow(clippy::too_many_arguments)]` 于 `handle_heartbeat`。
@@ -49,13 +50,14 @@
 
 - `cargo check --all-targets`（desktop）：通过。
 - `cargo check --no-default-features --features web --bin lanchat-web`：通过。
-- `cargo test`：**89 passed; 0 failed**（identity / trust / heartbeat / pathsafe / auth / web_server / tls 等模块回归用例）。
+- `cargo test`：**96 passed; 0 failed**（identity / trust / heartbeat / pathsafe / auth / web_server / tls / tls_proxy / file_auth 等模块回归用例）。
 - `cargo fmt --check`：干净。
 - `cargo clippy --all-targets -- -D warnings`：干净（desktop + web 双配置，`--no-default-features --features web`）。
 - `cargo check --all-targets`（desktop）：通过；`cargo check --all-targets --no-default-features --features web`：通过。
 
 ## Git 提交记录（本轮会话之前 + 本轮）
 
+- 3bd4918 feat(security): S7 文件传输授权绑定（mTLS DID + 信任门禁 + 幂等/限速）（本会话）
 - ab15ef6 feat(security): S6 rustls mTLS + SPKI pinning + HTTPS/WSS（本会话）
 - 6c511f4 feat(security): S5 控制面与对等面分离 + WS 签名认证
 - d22ba37 feat(security): S4 心跳 v2 接入真实发现循环，移除明文回退（本会话）
@@ -77,8 +79,9 @@
 - 构建：`cd src-tauri && cargo build --release --bin lanchat --features desktop`
 - Web：`cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features`
 - ARM64：`cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
-- 质量门禁现况：fmt 干净 / clippy 干净 / test 89 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
-- **下一步恢复点**：S7 —— 文件传输授权绑定（`docs/DEVELOPMENT_PLAN.md` S7 段）：`start_send` 删除 `receiver_addr` 入参、目标地址取自已认证 peer 记录；`start_send`/`file_request` 校验请求者 ∈ 已认证 peer、`sender_msg_id` 属于本机会话、文件在下载根目录内；加每 peer 速率限制与幂等请求 ID。`upload_file_http` 当前仍从 multipart 的 `peer_id` 字段取发送者身份，需改为已认证身份（mTLS 证书 / WS auth 绑定）。注意：S6 改了 `Cargo.toml`（x509-parser 提为正式依赖、reqwest 切 rustls-tls），公开发布前须重跑 `cargo audit`。
+- 质量门禁现况：fmt 干净 / clippy 干净 / test 96 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
+- **下一步恢复点**：S8 —— 可靠性（`docs/DEVELOPMENT_PLAN.md` S8 段）：心跳丢失 3 次/抖动处理、定向广播 + 组播 + 退避、SQLite WAL + busy_timeout + user_version 迁移、文件传输 SHA-256 校验 / 断点续传 / 原子写 / 启动清理 `.downloading`、合并两套 `start_listening`（桌面 + Web）。注意：S6 改了 `Cargo.toml`（x509-parser 提为正式依赖、reqwest 切 rustls-tls），公开发布前须重跑 `cargo audit`。
+- **已知限制（web 模式）**：浏览器无法提供 mTLS 客户端证书，`src/js/api.js` 中 `http://` 直连 peer 口（api.js:528/582/998/1011）在 S6 后不可用；桌面端走 Tauri IPC/WS 后端 HTTPS 路径正常。`apiRequestFile`（api.js:1008）当前无调用点。
 
 ## 开放决策（来自 AGENTS.md / DEVELOPMENT_PLAN.md）
 
@@ -92,3 +95,4 @@
 - 2026-12-08：更新至 S4 完成（d22ba37），记录测试 73 passed / fmt+clippy 干净、三入口集成、环境坑与 S5 恢复点。
 - 2026-12-08：更新至 S5 完成（6c511f4），记录测试 80 passed / fmt+clippy 干净 / 双配置 check 通过、S6 恢复点。
 - 2026-12-08：更新至 S6 完成（本会话），记录测试 89 passed / fmt+clippy 干净（双配置）、S7 恢复点。
+- 2026-12-08：更新至 S7 完成（3bd4918），记录测试 96 passed / fmt+clippy 干净（双配置）、S8 恢复点与 web 模式 mTLS 限制。
