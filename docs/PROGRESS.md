@@ -17,14 +17,14 @@
 | S3 | Ed25519 身份基础设施 + TOFU 信任表 | 已完成（4dab07e、7dcbae2） |
 | S4 | 心跳 v2 验签、防重放、接入真实发现循环、移除明文回退 | 已完成（9cbd2fd、d22ba37） |
 | S5 | 控制面与对等面分离 + 认证授权 | 已完成（6c511f4） |
-| S6 | TLS（rustls mTLS + 指纹 pinning + HTTPS/WSS） | 已完成（本会话，见下） |
+| S6 | TLS（rustls mTLS + 指纹 pinning + HTTPS/WSS） | 已完成（ab15ef6） |
 | S7 | 文件传输授权绑定 | 待开始 |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 待开始 |
 | S9 | 构建、CI、发布准备 | 部分完成（BUILD.md / LICENSE_STATUS.md / workflows 已备，未发布） |
 
 ## 已完成
 
-- **S6（本会话，待提交）**：新增 `tls.rs`（rustls 0.23 全平台，SPKI SHA256=base32 指纹 pin 表；自定义 `PeerServerVerifier` 握手期比对 leaf 证书 SPKI 与已学 pin，不符即拒、拒绝中间证书链；`PeerClientVerifier` 强制 mTLS，只接受 SAN 带 `lanchat://` 的 Ed25519 叶证书；握手签名 `verify_strict`；`make_server_config`/`make_client_config` 统一 ALPN `lanchat/2`）；新增 `tls_proxy.rs`（`0.0.0.0:port+1` 终止 mTLS 后转发到内部 `127.0.0.1:port+2` 的对等面 axum）。三入口统一心跳/广播端口为 `port+1`（与 mTLS 入口同号）。`messaging.rs` / `commands.rs` / `web_server.rs` 全部 `ws://`→`wss_connect`、`http://`→`https_client_for/https_url`，删除明文 TCP 回退路径；控制面只绑回环。9 项 tls 单测（含 MITM 证书不一致被拒、非 lanchat 证书被拒、中间证书链被拒）。测试 **89 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
+- **S6（ab15ef6，本会话）**：新增 `tls.rs`（rustls 0.23 全平台，SPKI SHA256=base32 指纹 pin 表；自定义 `PeerServerVerifier` 握手期比对 leaf 证书 SPKI 与已学 pin，不符即拒、拒绝中间证书链；`PeerClientVerifier` 强制 mTLS，只接受 SAN 带 `lanchat://` 的 Ed25519 叶证书；握手签名 `verify_strict`；`make_server_config`/`make_client_config` 统一 ALPN `lanchat/2`）；新增 `tls_proxy.rs`（`0.0.0.0:port+1` 终止 mTLS 后转发到内部 `127.0.0.1:port+2` 的对等面 axum）。三入口统一心跳/广播端口为 `port+1`（与 mTLS 入口同号）。`messaging.rs` / `commands.rs` / `web_server.rs` 全部 `ws://`→`wss_connect`、`http://`→`https_client_for/https_url`，删除明文 TCP 回退路径；控制面只绑回环。9 项 tls 单测（含 MITM 证书不一致被拒、非 lanchat 证书被拒、中间证书链被拒）。测试 **89 passed** / fmt 干净 / clippy 干净（desktop + web 双配置）。
 - **S5（6c511f4）**：`auth.rs` 新增 WS 签名认证帧（`build_ws_auth` / `verify_ws_auth` / `bind_identity` / 会话令牌 / 常量时间比较，4 单测）；`web_server.rs` 路由拆三段（public / UI / peer），UI 面 middleware 强制「回环或显式开启 LAN Web」+ 会话 Cookie（`HttpOnly; SameSite=Strict`），移除 CORS `Any`，`/api/login` 走口令下发 Cookie；WS 升级校验 `Origin` 必须与 `Host` 同源，首帧必须签名认证帧，业务帧 `from_id` 用已认证身份覆盖（防冒充）；`send_json_via_ws` 先发认证帧再发业务帧（进程级 `identity::global()` 单例，三入口启动注入）；补 3 项 S5 回归测试。测试 80 passed / fmt 干净 / clippy 干净（desktop + web 双配置 check 通过）。
 - **S4（d22ba37，本会话）**：`discovery.rs` 合并桌面/Web 两套发现循环为单一 `handle_heartbeat`：验签（`heartbeat::parse_and_verify`）→ TOFU 写表（`trust::observe`，同 id 换钥/撤销直接拒）→ 地址采纳策略（已有连接忽略包内端口，防重放劫持）→ 入库 → 必要时应答（reply 标记被签名覆盖，不会对答风暴）。三入口（main.rs / lib.rs / server_main.rs）统一构造 `Arc<Identity>` 并注入；移除 v1 明文发现路径。修复 web feature 下 `resend_pending_messages` 缺参编译错误。`identity.rs` 抽出 `spki_sha256_of_public_key`；`trust.rs` 新增 `ObserveOutcome::trust_state/allows_connection`。新增 `#[allow(clippy::too_many_arguments)]` 于 `handle_heartbeat`。
 - **S4 前置（9cbd2fd）**：UDP 心跳 v2 签名报文与防重放（nonce 缓存、时间窗口、公钥与 device_id 绑定）。
@@ -56,7 +56,7 @@
 
 ## Git 提交记录（本轮会话之前 + 本轮）
 
-- （待提交）feat(security): S6 rustls mTLS + SPKI pinning + HTTPS/WSS（本会话）
+- ab15ef6 feat(security): S6 rustls mTLS + SPKI pinning + HTTPS/WSS（本会话）
 - 6c511f4 feat(security): S5 控制面与对等面分离 + WS 签名认证
 - d22ba37 feat(security): S4 心跳 v2 接入真实发现循环，移除明文回退（本会话）
 - 9cbd2fd feat(heartbeat): UDP 心跳 v2 签名报文与防重放
