@@ -71,6 +71,9 @@ pub struct AppState {
     pub ws_nonces: Arc<ReplayCache>,
     /// 设备身份（供 WS 首包签名）。
     pub identity: Arc<Identity>,
+    /// S6：true 表示此 AppState 服务于经 mTLS 的对等端口，
+    /// 只允许 peer_router 的路由，且 WS 必须走签名认证。
+    pub peer_mode: bool,
     #[cfg(feature = "desktop")]
     pub app_handle: Option<tauri::AppHandle>,
 }
@@ -114,7 +117,8 @@ pub async fn start_server(
         session_token,
         lan_web_enabled,
         ws_nonces: Arc::new(ReplayCache::new()),
-        identity,
+        identity: identity.clone(),
+        peer_mode: false,
         #[cfg(feature = "desktop")]
         app_handle,
     });
@@ -171,28 +175,76 @@ pub async fn start_server(
         .route("/api/start_send", post(start_send_http))
         .route("/ws", get(websocket_handler));
 
-    let app = Router::new()
+    // S6：控制面与对等面物理分层。
+    //  - UI 面：只绑 127.0.0.1:<port>，浏览器/Tauri 直接访问。
+    //  - 对等面：只绑 127.0.0.1:<port+2>，外部不可直达。
+    //  - mTLS 代理：绑 0.0.0.0:<port+1>，完成证书 + pin 校验后转发到内部端口。
+    //  UDP 心跳广播的端口是 <port+1>（由三个入口传入），因此 peer_addr 中的
+    //  端口恰好就是 mTLS 入口端口。
+    let ui_app = Router::new()
         .merge(public_router)
         .merge(ui_router)
-        .merge(peer_router)
-        .layer(axum::extract::DefaultBodyLimit::disable()) // 无限制
-        .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    // 对等面必须监听 0.0.0.0；UI 面由 middleware 强制回环，等价于分端口绑定。
-    let listener = match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await {
+    let peer_state = Arc::new(AppState {
+        peer_mode: true,
+        ..(*state).clone()
+    });
+    let peer_app = Router::new()
+        .merge(peer_router)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(peer_state)
+        .into_make_service_with_connect_info::<SocketAddr>();
+
+    let ui_listener = match tokio::net::TcpListener::bind(format!("127.0.0.1:{}", port)).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[Web Server] 无法绑定端口 {}: {}", port, e);
+            eprintln!("[Web Server] 无法绑定 UI 端口 {}: {}", port, e);
             return;
         }
     };
+    let internal_port = port.saturating_add(2);
+    let peer_listener =
+        match tokio::net::TcpListener::bind(format!("127.0.0.1:{}", internal_port)).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[Web Server] 无法绑定内部对等端口 {}: {}", internal_port, e);
+                return;
+            }
+        };
+
+    let tls_port = port.saturating_add(1);
+    let server_config = match crate::tls::make_server_config(&identity) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[Web Server] 构造 mTLS 配置失败: {}", e);
+            return;
+        }
+    };
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
     println!(
-        "[Web Server] 启动在端口 {} (无文件大小限制, UI 仅回环)",
-        port
+        "[Web Server] UI 127.0.0.1:{} | mTLS 0.0.0.0:{} | 内部对等 127.0.0.1:{}",
+        port, tls_port, internal_port
     );
-    if let Err(e) = axum::serve(listener, app).await {
-        eprintln!("[Web Server] 服务异常退出: {}", e);
+
+    let ui_service = axum::serve(ui_listener, ui_app);
+    let peer_service = axum::serve(peer_listener, peer_app);
+    let tls_bind = format!("0.0.0.0:{}", tls_port);
+    let tls_upstream = format!("127.0.0.1:{}", internal_port);
+    let proxy = crate::tls_proxy::run(&tls_bind, &tls_upstream, acceptor);
+
+    let (ui_res, peer_res, proxy_res) = tokio::join!(ui_service, peer_service, proxy);
+    if let Err(e) = ui_res {
+        eprintln!("[Web Server] UI 服务异常退出: {}", e);
+    }
+    if let Err(e) = peer_res {
+        eprintln!("[Web Server] 内部对等服务异常退出: {}", e);
+    }
+    if let Err(e) = proxy_res {
+        eprintln!("[Web Server] mTLS 代理异常退出: {}", e);
     }
 }
 
@@ -705,8 +757,15 @@ async fn upload_to_receiver(
     let mut chunk_index = 0usize;
     let mut offset: usize = 0;
     let start_time = std::time::Instant::now();
-    let client = reqwest::Client::new();
-    let upload_url = format!("http://{}/api/upload", peer_addr);
+    // S6：mTLS HTTPS（不再明文 HTTP）
+    let client = match crate::tls::https_client_for(&peer_addr) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[File] mTLS 客户端创建失败: {}", e);
+            return;
+        }
+    };
+    let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
 
     loop {
         let mut buf = vec![0u8; chunk_size];
@@ -1070,7 +1129,8 @@ async fn websocket_handler(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    let is_local = addr.ip().is_loopback();
+    // S6：对等面经 mTLS 代理后源地址是 127.0.0.1，不能只看 IP。
+    let is_local = !state.peer_mode && addr.ip().is_loopback();
     ws.on_upgrade(move |socket| handle_websocket(socket, state, is_local))
 }
 

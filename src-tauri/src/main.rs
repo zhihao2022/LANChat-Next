@@ -284,12 +284,14 @@ fn main() {
                 let peer_manager_clone = peer_manager.clone();
                 let pool_for_discovery = pool.clone();
                 let identity_for_listen = identity.clone();
+                // S6：心跳端口即 mTLS 入口端口（UI 端口 + 1）。
+                let tls_port = port.saturating_add(1);
                 tokio::spawn(async move {
                     println!("[Main] 开启监听线程...");
                     lanchat::network::discovery::start_listening(
                         identity_for_listen,
                         name1,
-                        port,
+                        tls_port,
                         peer_manager_clone,
                         pool_for_discovery,
                         Some(h1),
@@ -303,7 +305,7 @@ fn main() {
                     println!("[Main] 开启广播线程...");
                     lanchat::network::discovery::start_announcing(
                         identity_for_announce,
-                        port,
+                        tls_port,
                         pool2,
                     )
                     .await;

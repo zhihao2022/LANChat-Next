@@ -283,6 +283,10 @@ async fn handle_heartbeat(
         return;
     }
 
+    // S6：为该地址固定心跳声明的 TLS 身份。后续 WSS / HTTPS 握手会用
+    // 这个 pin 校验 leaf 证书的 SPKI 指纹；未通过心跳学习的地址一律拒绝。
+    crate::tls::set_pin(&peer_addr, &hb.device_id);
+
     let is_new_or_reconnected = peer_manager.add_or_update_with_memory(
         hb.device_id.clone(),
         hb.name.clone(),

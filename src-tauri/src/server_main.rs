@@ -33,7 +33,7 @@ async fn main() {
     // 身份目录与数据库同目录，必须在 db_dir 被 move 进 init_db_standalone 前算出。
     let identity_dir = db_dir
         .clone()
-        .unwrap_or_else(|| lanchat::config_file::get_default_db_dir());
+        .unwrap_or_else(lanchat::config_file::get_default_db_dir);
     let pool = lanchat::db::init_db_standalone(db_dir)
         .await
         .expect("数据库初始化失败");
@@ -82,6 +82,9 @@ async fn main() {
         .await;
     });
 
+    // S6：心跳端口即 mTLS 入口端口（UI 端口 + 1）。
+    let tls_port = port.saturating_add(1);
+
     // 2. 启动 UDP 监听
     let listen_name = my_name.clone();
     let peer_manager_clone = peer_manager.clone();
@@ -91,7 +94,7 @@ async fn main() {
         lanchat::network::discovery::start_listening(
             identity_for_listen,
             listen_name,
-            port,
+            tls_port,
             peer_manager_clone,
             pool_for_discovery,
         )
@@ -102,14 +105,18 @@ async fn main() {
     let identity_for_announce = identity.clone();
     let announce_pool = pool.clone();
     tokio::spawn(async move {
-        lanchat::network::discovery::start_announcing(identity_for_announce, port, announce_pool)
-            .await;
+        lanchat::network::discovery::start_announcing(
+            identity_for_announce,
+            tls_port,
+            announce_pool,
+        )
+        .await;
     });
 
     println!("[Server Main] ========================================");
-    println!("[Server Main] Web 服务器: http://localhost:{}", port);
-    println!("[Server Main] WebSocket: ws://localhost:{}/ws", port);
-    println!("[Server Main] UDP 广播端口: {}", port);
+    println!("[Server Main] Web UI: http://localhost:{}", port);
+    println!("[Server Main] mTLS 对等端口: {}", tls_port);
+    println!("[Server Main] UDP 广播端口: {}", tls_port);
     println!("[Server Main] ========================================");
 
     // 防止主线程退出

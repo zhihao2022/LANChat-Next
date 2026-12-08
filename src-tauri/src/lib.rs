@@ -21,6 +21,8 @@ pub mod models;
 pub mod network;
 pub mod pathsafe;
 pub mod peers;
+pub mod tls;
+pub mod tls_proxy;
 pub mod trust;
 pub mod utils;
 pub mod web_server;
@@ -144,12 +146,14 @@ pub fn run() {
                 let peer_manager_clone = peer_manager.clone();
                 let pool_for_discovery = pool.clone();
                 let identity_for_listen = identity.clone();
+                // S6：心跳端口即 mTLS 入口端口（UI 端口 + 1）。
+                let tls_port = port.saturating_add(1);
                 tokio::spawn(async move {
                     println!("[Lib] 开启监听线程...");
                     network::discovery::start_listening(
                         identity_for_listen,
                         name1,
-                        port,
+                        tls_port,
                         peer_manager_clone,
                         pool_for_discovery,
                         Some(h1),
@@ -161,7 +165,8 @@ pub fn run() {
                 let identity_for_announce = identity.clone();
                 tokio::spawn(async move {
                     println!("[Lib] 开启广播线程...");
-                    network::discovery::start_announcing(identity_for_announce, port, pool2).await;
+                    network::discovery::start_announcing(identity_for_announce, tls_port, pool2)
+                        .await;
                 });
 
                 // 启动 HTTP 服务器（用于接收文件和 WebSocket 消息）

@@ -140,7 +140,7 @@ impl Identity {
 
     /// 仅用于测试：在内存里生成一个不落盘的身份。
     #[cfg(test)]
-    fn generate_ephemeral() -> Self {
+    pub(crate) fn generate_ephemeral() -> Self {
         let signing = SigningKey::generate(&mut rand::rngs::OsRng);
         let verifying = signing.verifying_key();
         let cert_der = self_sign(&signing, &verifying).expect("生成证书失败");

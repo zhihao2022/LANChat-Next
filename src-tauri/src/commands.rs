@@ -190,12 +190,10 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         file_size, adjusted_chunk_size, total_chunks
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| format!("创建客户端失败: {}", e))?;
+    // S6：mTLS HTTPS（不再明文 HTTP）
+    let client = crate::tls::https_client_for(&peer_addr)?;
 
-    let upload_url = format!("http://{}/api/upload", peer_addr);
+    let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
 
     let mut offset = 0;
     let mut chunk_index = 0;
@@ -702,10 +700,14 @@ pub async fn send_file(
         }));
     }
 
-    // ── 检查接收端的 auto_download 设置 ──
+    // ── 检查接收端的 auto_download 设置（S6：mTLS） ──
     let auto_enabled = {
-        let auto_dl_url = format!("http://{}/api/auto_download", peer_addr);
-        match reqwest::Client::new().get(&auto_dl_url).send().await {
+        let auto_dl_url = crate::tls::https_url(&peer_addr, "/api/auto_download");
+        match crate::tls::https_client_for(&peer_addr)?
+            .get(&auto_dl_url)
+            .send()
+            .await
+        {
             Ok(resp) => {
                 if let Ok(data) = resp.json::<serde_json::Value>().await {
                     data.get("enabled")
@@ -1339,10 +1341,14 @@ pub async fn send_file_from_fd(
             }));
         }
 
-        // ── 1. 检查接收端的 auto_download 设置 ──
+        // ── 1. 检查接收端的 auto_download 设置（S6：mTLS） ──
         let auto_enabled = {
-            let auto_dl_url = format!("http://{}/api/auto_download", peerAddr);
-            match reqwest::Client::new().get(&auto_dl_url).send().await {
+            let auto_dl_url = crate::tls::https_url(&peerAddr, "/api/auto_download");
+            match crate::tls::https_client_for(&peerAddr)?
+                .get(&auto_dl_url)
+                .send()
+                .await
+            {
                 Ok(resp) => {
                     if let Ok(data) = resp.json::<serde_json::Value>().await {
                         data.get("enabled")

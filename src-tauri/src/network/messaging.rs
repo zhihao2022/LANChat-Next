@@ -35,53 +35,26 @@ pub async fn send_handshake(peer_addr: &str, from_id: String, action: &str) -> R
 
     let json = serde_json::to_string(&handshake).map_err(|e| format!("序列化失败: {}", e))?;
 
-    // 尝试通过 WebSocket 发送
-    let ws_url = format!("ws://{}/ws", peer_addr);
-
-    match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok((mut ws_stream, _)) => {
-            use futures_util::SinkExt;
-            use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
-
-            ws_stream
-                .send(WsMessage::Text(json))
-                .await
-                .map_err(|e| format!("发送握手失败: {}", e))?;
-
-            let _ = ws_stream.close(None).await;
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("[Messaging] 握手 WebSocket 连接失败: {}, 尝试 TCP", e);
-            send_handshake_via_tcp(peer_addr, handshake).await
-        }
+    // S6：对等面统一走 mTLS WSS；失败不再回退到明文 TCP。
+    let mut ws_stream = crate::tls::wss_connect(peer_addr).await?;
+    let identity = crate::identity::global()
+        .ok_or_else(|| "设备身份尚未初始化，无法发送认证帧".to_string())?;
+    let auth_frame = crate::auth::build_ws_auth(identity)
+        .map_err(|e| format!("构造 WS 认证帧失败: {}", e))?
+        .to_string();
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+        ws_stream
+            .send(WsMessage::Text(auth_frame))
+            .await
+            .map_err(|e| format!("发送 WS 认证帧失败: {}", e))?;
+        ws_stream
+            .send(WsMessage::Text(json))
+            .await
+            .map_err(|e| format!("发送握手失败: {}", e))?;
+        let _ = ws_stream.close(None).await;
     }
-}
-
-// 通过 TCP 发送握手消息
-async fn send_handshake_via_tcp(
-    peer_addr: &str,
-    handshake: HandshakeMessage,
-) -> Result<(), String> {
-    use tokio::net::TcpStream;
-
-    let mut stream = TcpStream::connect(peer_addr)
-        .await
-        .map_err(|e| format!("TCP 连接失败: {}", e))?;
-
-    let json = serde_json::to_string(&handshake).map_err(|e| format!("序列化失败: {}", e))?;
-
-    let len = json.len() as u32;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| format!("发送长度失败: {}", e))?;
-
-    stream
-        .write_all(json.as_bytes())
-        .await
-        .map_err(|e| format!("发送握手失败: {}", e))?;
-
     Ok(())
 }
 
@@ -109,59 +82,27 @@ pub async fn send_text_message(
     // 序列化为 JSON
     let json = serde_json::to_string(&message).map_err(|e| format!("序列化失败: {}", e))?;
 
-    // 尝试通过 WebSocket 发送
-    let ws_url = format!("ws://{}/ws", peer_addr);
-
-    match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok((mut ws_stream, _)) => {
-            println!("[Messaging] WebSocket 连接成功");
-
-            use futures_util::SinkExt;
-            use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
-
-            ws_stream
-                .send(WsMessage::Text(json))
-                .await
-                .map_err(|e| format!("发送失败: {}", e))?;
-
-            // 优雅地关闭连接
-            let _ = ws_stream.close(None).await;
-
-            println!("[Messaging] 消息发送成功");
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("[Messaging] WebSocket 连接失败: {}, 尝试 TCP", e);
-            // 回退到 TCP
-            send_via_tcp(peer_addr, message).await
-        }
+    // S6：统一走 mTLS WSS，不再回退到明文 TCP。
+    let mut ws_stream = crate::tls::wss_connect(peer_addr).await?;
+    let identity = crate::identity::global()
+        .ok_or_else(|| "设备身份尚未初始化，无法发送认证帧".to_string())?;
+    let auth_frame = crate::auth::build_ws_auth(identity)
+        .map_err(|e| format!("构造 WS 认证帧失败: {}", e))?
+        .to_string();
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+        ws_stream
+            .send(WsMessage::Text(auth_frame))
+            .await
+            .map_err(|e| format!("发送 WS 认证帧失败: {}", e))?;
+        ws_stream
+            .send(WsMessage::Text(json))
+            .await
+            .map_err(|e| format!("发送失败: {}", e))?;
+        let _ = ws_stream.close(None).await;
     }
-}
-
-// 通过 TCP 发送(回退方案)
-async fn send_via_tcp(peer_addr: &str, message: TextMessage) -> Result<(), String> {
-    use tokio::net::TcpStream;
-
-    let mut stream = TcpStream::connect(peer_addr)
-        .await
-        .map_err(|e| format!("TCP 连接失败: {}", e))?;
-
-    let json = serde_json::to_string(&message).map_err(|e| format!("序列化失败: {}", e))?;
-
-    // 发送消息长度(4字节)
-    let len = json.len() as u32;
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| format!("发送长度失败: {}", e))?;
-
-    // 发送消息内容
-    stream
-        .write_all(json.as_bytes())
-        .await
-        .map_err(|e| format!("发送消息失败: {}", e))?;
-
-    println!("[Messaging] TCP 消息发送成功");
+    println!("[Messaging] 消息发送成功");
     Ok(())
 }
 
@@ -177,29 +118,23 @@ pub async fn send_json_via_ws(peer_addr: &str, json: &str) -> Result<(), String>
         .map_err(|e| format!("构造 WS 认证帧失败: {}", e))?
         .to_string();
 
-    let ws_url = format!("ws://{}/ws", peer_addr);
-    match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok((mut ws_stream, _)) => {
-            use futures_util::SinkExt;
-            use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
-            // 第一帧：签名认证帧
-            ws_stream
-                .send(WsMessage::Text(auth_frame))
-                .await
-                .map_err(|e| format!("发送 WS 认证帧失败: {}", e))?;
-            // 第二帧：业务负载
-            ws_stream
-                .send(WsMessage::Text(json.to_string()))
-                .await
-                .map_err(|e| format!("发送 WS 消息失败: {}", e))?;
-            let _ = ws_stream.close(None).await;
-            Ok(())
-        }
-        Err(e) => {
-            eprintln!("[Messaging] 发送 JSON via WS 失败: {}", e);
-            Err(format!("WS 连接失败: {}", e))
-        }
+    let mut ws_stream = crate::tls::wss_connect(peer_addr).await?;
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+        // 第一帧：签名认证帧
+        ws_stream
+            .send(WsMessage::Text(auth_frame))
+            .await
+            .map_err(|e| format!("发送 WS 认证帧失败: {}", e))?;
+        // 第二帧：业务负载
+        ws_stream
+            .send(WsMessage::Text(json.to_string()))
+            .await
+            .map_err(|e| format!("发送 WS 消息失败: {}", e))?;
+        let _ = ws_stream.close(None).await;
     }
+    Ok(())
 }
 
 // 启动消息接收服务器
@@ -479,12 +414,10 @@ async fn resend_file_background(
         .await
         .map_err(|e| format!("无法打开文件: {}", e))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300)) // 5 分钟超时
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+    // S6：mTLS HTTPS，不再使用明文 HTTP。
+    let client = crate::tls::https_client_for(peer_addr)?;
 
-    let upload_url = format!("http://{}/api/upload", peer_addr);
+    let upload_url = crate::tls::https_url(peer_addr, "/api/upload");
     let chunk_size = 50 * 1024 * 1024;
     let total_chunks = (file_size + chunk_size - 1) / chunk_size;
     let mut offset = 0;
@@ -593,21 +526,25 @@ pub async fn resend_pending_messages(
                 } else if msg_type == "file" {
                     match (file_path.as_ref(), file_size) {
                         (Some(path), Some(size)) if !path.trim().is_empty() => {
-                            // 检查接收端 auto_download 设置
-                            let auto_dl_url = format!("http://{}/api/auto_download", peer_addr);
-                            let auto_enabled =
-                                match reqwest::Client::new().get(&auto_dl_url).send().await {
-                                    Ok(resp) => {
-                                        if let Ok(data) = resp.json::<serde_json::Value>().await {
-                                            data.get("enabled")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(true)
-                                        } else {
-                                            true
-                                        }
+                            // 检查接收端 auto_download 设置（S6：mTLS）
+                            let auto_dl_url =
+                                crate::tls::https_url(peer_addr, "/api/auto_download");
+                            let auto_enabled = match crate::tls::https_client_for(peer_addr)?
+                                .get(&auto_dl_url)
+                                .send()
+                                .await
+                            {
+                                Ok(resp) => {
+                                    if let Ok(data) = resp.json::<serde_json::Value>().await {
+                                        data.get("enabled")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(true)
+                                    } else {
+                                        true
                                     }
-                                    Err(_) => true,
-                                };
+                                }
+                                Err(_) => true,
+                            };
 
                             if auto_enabled {
                                 // 自动下载开启 → 直接上传（原行为）
@@ -636,12 +573,17 @@ pub async fn resend_pending_messages(
                                     "file_size": size,
                                     "sender_msg_id": msg_id,
                                 });
-                                let ws_url = format!("ws://{}/ws", peer_addr);
-                                if let Ok((mut ws_stream, _)) =
-                                    tokio_tungstenite::connect_async(&ws_url).await
+                                if let Ok(mut ws_stream) = crate::tls::wss_connect(peer_addr).await
                                 {
                                     use futures_util::SinkExt;
                                     use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+                                    if let Some(identity) = crate::identity::global() {
+                                        if let Ok(auth) = crate::auth::build_ws_auth(identity) {
+                                            let _ = ws_stream
+                                                .send(WsMessage::Text(auth.to_string()))
+                                                .await;
+                                        }
+                                    }
                                     let _ =
                                         ws_stream.send(WsMessage::Text(offer.to_string())).await;
                                     let _ = ws_stream.close(None).await;
@@ -686,12 +628,17 @@ pub async fn resend_pending_messages(
                                     "file_size": size,
                                     "sender_msg_id": msg_id,
                                 });
-                                let ws_url = format!("ws://{}/ws", peer_addr);
-                                if let Ok((mut ws_stream, _)) =
-                                    tokio_tungstenite::connect_async(&ws_url).await
+                                if let Ok(mut ws_stream) = crate::tls::wss_connect(peer_addr).await
                                 {
                                     use futures_util::SinkExt;
                                     use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+                                    if let Some(identity) = crate::identity::global() {
+                                        if let Ok(auth) = crate::auth::build_ws_auth(identity) {
+                                            let _ = ws_stream
+                                                .send(WsMessage::Text(auth.to_string()))
+                                                .await;
+                                        }
+                                    }
                                     let _ =
                                         ws_stream.send(WsMessage::Text(offer.to_string())).await;
                                     let _ = ws_stream.close(None).await;
