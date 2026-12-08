@@ -570,23 +570,84 @@ async fn offer_file_http(
 }
 
 // ── 对方请求开始发送文件（POST /api/start_send） ──
+// S7：删除 receiver_addr 入参，目标地址一律取自已认证 peer 记录。
 #[derive(Deserialize)]
 struct StartSendRequest {
     sender_msg_id: i64,
-    receiver_addr: String,
 }
 
 async fn start_send_http(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<StartSendRequest>,
 ) -> impl IntoResponse {
+    // S7：从 mTLS 代理注入的可信头取对端 DID；缺失或格式非法 → 403。
+    let did = match crate::file_auth::did_from_headers(&headers) {
+        Some(d) => d,
+        None => {
+            eprintln!("[S7] /api/start_send 拒绝：缺少可信设备身份头");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "缺少可信设备身份（请经 mTLS 访问）".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // S7：信任表 + 可信来源地址 + 速率限制 + 幂等。
+    let trusted_ip = match crate::file_auth::authorize(
+        &state.pool,
+        &did,
+        payload.sender_msg_id,
+        &state.peer_manager,
+    )
+    .await
+    {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("[S7] /api/start_send 拒绝 did={}: {}", did, e.as_str());
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: e.as_str().to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // 用已认证 DID 反查可信来源地址（唯一合法地址来源）。
+    let receiver_addr = match state
+        .peer_manager
+        .get_all_peers()
+        .iter()
+        .find(|p| p.id == did)
+        .map(|p| p.addr.clone())
+    {
+        Some(a) => a,
+        None => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "对端不在已知设备表中".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+
     println!(
-        "[手动下载] HTTP请求开始发送文件: msg_id={}, 接收端={}",
-        payload.sender_msg_id, payload.receiver_addr
+        "[手动下载] HTTP请求开始发送文件: msg_id={}, 已认证接收端={} ({})",
+        payload.sender_msg_id, did, trusted_ip
     );
 
-    // 查询发送端 DB 中的文件记录
-    match crate::db::get_sender_file_by_msg_id(&state.pool, payload.sender_msg_id).await {
+    // S7：查询文件时额外校验 receiver_id == 已认证 DID。
+    // 攻击者枚举他人 sender_msg_id 会因 receiver_id 不匹配而 403。
+    match crate::db::get_sender_file_by_msg_id_for_peer(&state.pool, payload.sender_msg_id, &did)
+        .await
+    {
         Ok((file_path, file_name, file_size)) => {
             if file_path.is_empty() || !std::path::Path::new(&file_path).exists() {
                 if file_path.is_empty() {
@@ -596,7 +657,7 @@ async fn start_send_http(
                         "sender_msg_id": payload.sender_msg_id,
                         "file_name": file_name,
                         "file_size": file_size,
-                        "receiver_addr": payload.receiver_addr,
+                        "receiver_addr": receiver_addr,
                     });
                     let _ = state.ws_broadcast.send(start_evt.to_string());
                     #[cfg(feature = "desktop")]
@@ -630,7 +691,7 @@ async fn start_send_http(
                     "sender_msg_id": payload.sender_msg_id,
                 });
                 let _ = crate::network::messaging::send_json_via_ws(
-                    &payload.receiver_addr,
+                    &receiver_addr,
                     &notice.to_string(),
                 )
                 .await;
@@ -674,7 +735,7 @@ async fn start_send_http(
             // 调用同步的上传函数
             let _ = state.pool.clone();
             let pool = state.pool.clone();
-            let receiver_addr = payload.receiver_addr.clone();
+            let receiver_addr = receiver_addr.clone();
             let fname = file_name.clone();
             let fsize = file_size as usize;
             let fpath = file_path.clone();
@@ -719,10 +780,10 @@ async fn start_send_http(
                 .into_response()
         }
         Err(e) => (
-            StatusCode::NOT_FOUND,
+            // S7：文件不属于该已认证接收者（枚举他人 msg_id）→ 403。
+            StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": format!("查询文件记录失败: {}", e),
-                "not_found": true,
+                "error": format!("无权限访问该文件记录: {}", e),
             })),
         )
             .into_response(),
@@ -1400,8 +1461,23 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             break;
                         }
 
-                        // 查询发送端文件记录
-                        match crate::db::get_sender_file_by_msg_id(&state.pool, sender_msg_id).await
+                        // S7：WS 路径已由 S5 的 bind_identity 绑定身份，from_id
+                        // 就是已认证 device_id。校验 sender_msg_id 属于发给该
+                        //  peer 的文件（枚举他人 msg_id → 丢弃请求），并做幂等。
+                        if !crate::trust::is_valid_peer_id(from_id)
+                            || crate::file_auth::claim_once(from_id, sender_msg_id).is_err()
+                        {
+                            eprintln!("[S7] WS file_request 拒绝：身份无效或重复请求");
+                            continue;
+                        }
+
+                        // S7：查询文件记录时要求 receiver_id == 已认证 DID。
+                        match crate::db::get_sender_file_by_msg_id_for_peer(
+                            &state.pool,
+                            sender_msg_id,
+                            from_id,
+                        )
+                        .await
                         {
                             Ok((file_path, fname, fsize)) => {
                                 // 立即更新为 uploading，前端显示「上传中」
@@ -1795,9 +1871,41 @@ async fn save_message_to_db(
 
 async fn upload_file_http(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
     println!("[Web Server] 收到文件上传请求");
+
+    // S7：发送者身份一律取自 mTLS 代理注入的可信 DID，不再信任 multipart
+    // 里客户端自带的 peer_id 字段（攻击者可伪造）。
+    let trusted_did = match crate::file_auth::did_from_headers(&headers) {
+        Some(d) => d,
+        None => {
+            eprintln!("[S7] /api/upload 拒绝：缺少可信设备身份头");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "缺少可信设备身份（请经 mTLS 访问）".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    // 信任表门禁：撤销/换钥的对端不得上传。
+    let identity = match crate::trust::get(&state.pool, &trusted_did).await {
+        Ok(Some(i)) if i.trust_state.allows_connection() => i,
+        _ => {
+            eprintln!("[S7] /api/upload 拒绝：对端未被信任或已撤销");
+            return (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "对端未被信任".to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
+    let _ = identity; // 保留绑定，便于审计
 
     let mut sender_id = String::new();
     let mut file_name = String::new();
@@ -1933,6 +2041,16 @@ async fn upload_file_http(
     }
 
     let chunk_data = chunk_data.unwrap();
+
+    // S7：发送者 DID 以可信头为准；multipart 里的 peer_id 仅供参考日志，
+    // 绝不参与身份判定。
+    if !sender_id.is_empty() && sender_id != trusted_did {
+        println!(
+            "[S7] 忽略客户端自称的 peer_id={}（可信 DID={}）",
+            sender_id, trusted_did
+        );
+    }
+    sender_id = trusted_did.clone();
 
     // ── 第一块：智能命名协商 ──────────────────────────────────────────────
     // 最终写入的文件名（可能因重命名而与 file_name 不同）

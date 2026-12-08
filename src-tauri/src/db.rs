@@ -1,4 +1,4 @@
-﻿use crate::utils::generate_random_name;
+use crate::utils::generate_random_name;
 use sqlx::{sqlite::SqlitePool, Pool, Sqlite};
 use std::path::PathBuf;
 
@@ -1264,6 +1264,25 @@ pub async fn get_sender_file_by_msg_id(
         "SELECT file_path, content, file_size FROM messages WHERE id = ? AND sender_id = 'me'",
     )
     .bind(msg_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("查询发送端文件记录失败: {}", e))
+}
+
+/// S7：与 [`get_sender_file_by_msg_id`] 相同，但额外要求该文件的预期接收方
+/// 等于已认证的对端 DID。攻击者枚举别人的 `sender_msg_id` 时，因
+/// `receiver_id` 不匹配而取不到记录，返回 403。
+pub async fn get_sender_file_by_msg_id_for_peer(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    msg_id: i64,
+    receiver_id: &str,
+) -> Result<(String, String, i64), String> {
+    sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT file_path, content, file_size FROM messages \
+         WHERE id = ? AND sender_id = 'me' AND receiver_id = ?",
+    )
+    .bind(msg_id)
+    .bind(receiver_id)
     .fetch_one(pool)
     .await
     .map_err(|e| format!("查询发送端文件记录失败: {}", e))

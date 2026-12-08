@@ -15,6 +15,7 @@ pub mod android_fd;
 pub mod auth;
 pub mod config_file;
 pub mod db;
+pub mod file_auth;
 pub mod heartbeat;
 pub mod identity;
 pub mod models;
