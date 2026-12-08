@@ -399,7 +399,7 @@ pub fn address_policy(
 }
 
 /// 当前 Unix 秒。取不到系统时间时返回 0（会被时间窗口拒绝，属安全失败）。
-fn now_secs() -> i64 {
+pub fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

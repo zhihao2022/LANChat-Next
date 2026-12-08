@@ -266,31 +266,45 @@ fn main() {
             });
             handle.manage(lanchat::commands::AndroidShareState::new());
 
+            // 设备身份：Ed25519 私钥 + 自签证书，进程级单例。
+            let identity = Arc::new(
+                lanchat::identity::Identity::load_or_create(
+                    &lanchat::config_file::get_default_db_dir(),
+                )
+                .expect("设备身份加载失败"),
+            );
+            println!("[Main] 我的设备指纹: {}", identity.display_id());
+
             // 在 Tokio runtime 上下文中启动后台线程
             tauri::async_runtime::block_on(async {
                 let h1 = handle.clone();
-                let id1 = my_id.clone();
                 let name1 = my_name.clone();
                 let peer_manager_clone = peer_manager.clone();
                 let pool_for_discovery = pool.clone();
+                let identity_for_listen = identity.clone();
                 tokio::spawn(async move {
                     println!("[Main] 开启监听线程...");
                     lanchat::network::discovery::start_listening(
-                        port,
-                        id1,
+                        identity_for_listen,
                         name1,
-                        Some(h1),
+                        port,
                         peer_manager_clone,
                         pool_for_discovery,
+                        Some(h1),
                     )
                     .await;
                 });
 
-                let id2 = my_id.clone();
                 let pool2 = pool.clone();
+                let identity_for_announce = identity.clone();
                 tokio::spawn(async move {
                     println!("[Main] 开启广播线程...");
-                    lanchat::network::discovery::start_announcing(port, id2, pool2).await;
+                    lanchat::network::discovery::start_announcing(
+                        identity_for_announce,
+                        port,
+                        pool2,
+                    )
+                    .await;
                 });
 
                 let pool_clone = pool.clone();

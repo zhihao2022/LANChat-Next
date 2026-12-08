@@ -321,13 +321,20 @@ pub fn verify_signature(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
 /// 接收端拿到对端证书后，用它算 id 再与配置比对，等价于 Syncthing 的
 /// 「握手完成后计算远端 device ID」。
 pub fn device_id_of_public_key(public_key: &[u8]) -> Option<String> {
+    spki_sha256_of_public_key(public_key).map(|digest| data_encoding::BASE32_NOPAD.encode(&digest))
+}
+
+/// 公钥对应的 SPKI SHA-256（32 字节）。TOFU 入库用这个。
+///
+/// 与 [`device_id_of_public_key`] 共用同一份 SPKI 编码，保证「入库的指纹」
+/// 与「心跳里声明的 device_id」来自同一个算法。
+pub fn spki_sha256_of_public_key(public_key: &[u8]) -> Option<[u8; 32]> {
     let pk = <[u8; 32]>::try_from(public_key).ok()?;
     let vk = VerifyingKey::from_bytes(&pk).ok()?;
     let spki = spki_der_of(&vk);
     let mut hasher = Sha256::new();
     hasher.update(&spki);
-    let digest: [u8; 32] = hasher.finalize().into();
-    Some(data_encoding::BASE32_NOPAD.encode(&digest))
+    Some(hasher.finalize().into())
 }
 
 /// 只暴露公钥的 rcgen 适配器，用于交叉校验手工 SPKI 编码。

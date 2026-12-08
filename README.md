@@ -1,323 +1,69 @@
-
 # LANChat
 
-> A cross-platform, no-registration LAN chat app with file transfer support.
->
-> 📖 [中文文档](README_CN.md)
+> ⚠️ **安全状态：正在安全加固中，尚不可用于日常使用。**
+> 当前版本存在多个已记录的严重安全缺陷（P0-1 ~ P0-7），包括接口无认证、路径穿越、文件传输明文、存储型 XSS 等。
+> **请勿在真实局域网中运行，也不要对外分发。** 修复进度见 [docs/PROGRESS.md](docs/PROGRESS.md)，完整评审见 [docs/P0_REVIEW.md](docs/P0_REVIEW.md)。
 
-<img width="1923" height="2104" alt="LANChat screenshot" src="https://github.com/user-attachments/assets/454c170a-272a-4997-b096-569fc7c4dc53" />
+局域网内的即时通信与文件传输工具。**无注册、无中心服务器**：同一网段的设备通过 UDP 广播自动发现彼此，直连收发消息与文件，数据只在设备之间流动。
 
-## Features
+## 特性
 
-- 🚀 **No Registration** - Auto-generates random usernames; click to change anytime
-- 💻 **Cross-Platform** - Linux desktop, Windows desktop, Android App, Web
-- 🔍 **Auto Discovery** - UDP broadcast/multicast based LAN device discovery
-- 🔗 **Manual Discovery** - Add by IP, domain, or hostname; works across VLANs / WireGuard
-- 🔄 **Smart Reply** - Auto-replies to heartbeats; only one side needs to add the other for mutual discovery
-- 💬 **Real-time Chat** - Text messages, streaming messages, and file transfer
-- 📁 **File Transfer** - Large file chunked transfer with configurable auto-accept
-- 📸 **Image Preview** - Automatic preview for image messages
-- 💾 **History** - SQLite database for chat history
-- 🔧 **Port Config** - Customizable service port in settings, overridable via CLI
-- 📂 **Database Path** - Custom database location, persisted in config file
-- 🌐 **Web Client** - Deployable on headless servers
-- 🔔 **System Notifications** - Linux desktop, Windows desktop, Android App, Web
-- 💡 **Tray Icon Flash** - Click to jump to latest unread; right-click menu to toggle notifications
-- 🌍 **i18n** - Automatic system language detection, manual switch, tray menu hot-reload
-- 🤖 **[LANClaw](https://github.com/cap153/LANClaw) AI Bot** - Pi-powered AI chatbot with auto-reply, file analysis, and scheduled tasks
-- 📱 **Android Dual-Track File Engine** — SAF persistable permissions + Share Intent FD cache zero-copy dual track
-- 📁 **SAF File Picker** — Android native `ACTION_OPEN_DOCUMENT`; selected files remain readable across process/reboot
-- 🔁 **Offline Re-send** — Offline messages auto-cached; auto-re-send on reconnect, including files
-- 🔗 **Manual Receive** - Turn off **Auto Download** and click to download files manually
+- 自动发现同网段设备，无需手动配置地址
+- 点对点文字消息、文件传输、剪贴板共享
+- 支持主题定制与多语言
+- 数据保存在本地 SQLite，无云端依赖
 
-## Quick Start
+## 支持平台
 
-### AUR
+| 平台 | 形态 | 状态 |
+| --- | --- | --- |
+| Linux | 桌面应用（Tauri v2） | 构建脚本已就绪，**未验证** |
+| Windows x64 | 桌面应用 + NSIS/MSI 安装包 | 构建脚本已就绪，**未验证** |
+| Windows ARM64 | 桌面应用 + NSIS/MSI 安装包 | **本机实测通过**（NSIS + MSI） |
+| Android | Tauri v2 移动端 | 构建流程未验证，暂不支持发布 |
+| 服务器 | 独立 Web 服务端（`lanchat-web`，Axum） | 可构建，接口尚未加固 |
+
+## 从源码构建
+
+前置依赖与全部命令见 **[docs/BUILD.md](docs/BUILD.md)**。最快路径：
 
 ```bash
-paru -S lanchat-bin
+# 桌面端
+cd src-tauri && cargo build --release --bin lanchat --features desktop
+
+# Web 服务端
+cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features
+
+# Windows ARM64 安装包（NSIS）
+cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis
 ```
 
-### Releases
+前端无构建步骤：`src/` 目录本身就是产物（`tauri.conf.json` 中 `frontendDist: "../src"`），不需要 Node.js。
 
-[https://github.com/cap153/LANChat/releases](https://github.com/cap153/LANChat/releases)
+CI 配置见 [.github/workflows/build.yml](.github/workflows/build.yml)（构建）与 [.github/workflows/release.yml](.github/workflows/release.yml)（tag 触发发布）。
 
-### Build from Source
+## 项目文档
 
-Prerequisites:
+| 文档 | 内容 |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | 仓库导航、代码规范、安全不变量，**贡献前必读** |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前阶段与 P0 修复进度 |
+| [docs/P0_REVIEW.md](docs/P0_REVIEW.md) | 安全评审报告与全部待修问题 |
+| [docs/BUILD.md](docs/BUILD.md) | 构建、打包与验证说明 |
+| [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md) | 分阶段开发计划与开放决策 |
+| [docs/DEVICE_AUTH_DESIGN.md](docs/DEVICE_AUTH_DESIGN.md) | 设备身份与认证模型设计 |
 
-[https://v2.tauri.app/start/prerequisites/](https://v2.tauri.app/start/prerequisites/)
+## 许可证与版权
 
-```bash
-# Desktop Linux
-cargo tauri build --bundles deb
-cargo tauri build --bundles rpm
+**本仓库目前尚未包含 `LICENSE` 文件，版权归属待确认。**
 
-# Android APK
-cargo tauri android build --target aarch64
-./sign-apk.sh
+上游项目声明为 MIT，但本仓库的版权人与许可证文本尚未最终确认，因此暂不填写具体版权人，也不提供 `LICENSE` 文件。在其明确之前，本仓库不应被视为可按 MIT 条款使用。详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。
 
-# Windows desktop
-cd src-tauri
-cargo xwin build --release --bin lanchat --target x86_64-pc-windows-msvc
+## 来源与致谢
 
-# Web (lightweight, no GUI dependencies)
-cd src-tauri
-cargo build --release --bin lanchat-web --features web --no-default-features
-cargo build --no-default-features --features web --release --target x86_64-pc-windows-gnu # Windows web
-```
+本项目基于 **cap153** 的开源项目 [LANChat](https://github.com/cap153/LANChat) 二次开发：
 
-Or use the Makefile for one-click builds:
+- 原作者：**cap153**，原仓库：<https://github.com/cap153/LANChat>
+- 本仓库是**独立的二次开发发布版本**，保留上游的原始提交历史，但**不向上游提交 PR**；上游的改动、发布、支持均与本仓库无关。
 
-```bash
-make all          # Build all tested platforms
-make deb          # Linux .deb
-make rpm          # Linux .rpm
-make apk          # Android APK (auto-signed)
-make windows-desktop  # Windows desktop (requires cargo-xwin)
-make web          # Web (Linux)
-make web-windows  # Web (Windows)
-make help         # Show help
-```
-
-## Running
-
-1. Start the service (default port `8888`, configurable in settings):
-
-```bash
-# Desktop
-lanchat
-
-# Web
-lanchat-web
-```
-
-CLI arguments `--port` and `--db-path` override config file settings with highest priority.
-
-```bash
-# Web / Desktop
-lanchat --port 8889 --db-path /custom/path/lanchat.db
-```
-
-> [!TIP]
-> Run multiple instances by specifying different ports and database paths.  
-> Use the **Add** panel with `<IP>:<port>` to discover across ports.  
-> Once one side receives a heartbeat, the reply mechanism enables mutual discovery.
-
-2. Firewall configuration (ufw example):
-
-> [!IMPORTANT]
-> Ensure both TCP and UDP are allowed for the configured port.
-
-```bash
-# TCP: Web pages and WebSocket communication
-sudo ufw allow 8888/tcp
-# UDP: Device discovery (broadcast/multicast/heartbeat)
-sudo ufw allow 8888/udp
-```
-
-## Custom Themes
-
-Place custom `.css` files in the config directory (any filename):
-
-- **Linux**: `~/.config/lanchat/`
-- **Windows**: `%APPDATA%\.config\lanchat`
-
-See built-in themes for reference: [https://github.com/cap153/LANChat/tree/main/src/css](https://github.com/cap153/LANChat/tree/main/src/css)
-
-## Config File
-
-Port, language, and other settings are stored in `config.json`. CLI arguments `--port` and `--db-path` take highest priority.
-
-- **Linux**: `~/.config/lanchat/config.json`
-- **Windows**: `%APPDATA%\lanchat\config.json`
-- **macOS**: `~/Library/Application Support/lanchat/config.json`
-
-Example content:
-
-```json
-{
-  "db_path": null,
-  "port": 8888,
-  "lang": "en"
-}
-```
-
-| Field     | Description                                       |
-|-----------|---------------------------------------------------|
-| `db_path` | [Database path](#database); `null` = default      |
-| `port`    | Listening port, default 8888                      |
-| `lang`    | Interface language: `zh` (Chinese), `en` (English) |
-
-## Database
-
-Desktop and Web share the same database:
-
-- **Linux**: `~/.local/share/com.lanchat.app/lanchat.db`
-- **Windows**: `%APPDATA%\com.lanchat.app\lanchat.db`
-
-The database path can be changed in settings (requires restart). The path is stored in `~/.config/lanchat/config.json`.
-
-## Feature Status
-
-### ✅ Done
-
-- [x] Auto-generated random usernames
-- [x] Click username to rename
-- [x] LAN device discovery (UDP broadcast/multicast)
-- [x] Real-time online user list
-- [x] Standalone Web deployment
-- [x] Shared database between desktop and Web
-- [x] Settings panel (port, db path, download path)
-- [x] Chat history query
-- [x] Theme switching
-- [x] Android support
-- [x] Text message transfer
-- [x] File transfer
-- [x] Windows support
-- [x] Single instance lock
-- [x] Streaming file transfer
-- [x] Dynamic chunk size based on system memory
-- [x] Broadcast and multicast support
-- [x] Android hotspot random subnet brute-force
-- [x] Web: click file message to download directly
-- [x] Desktop: click file message to open containing folder
-- [x] Android: receive shared files from other apps and send
-- [x] Android: share file messages to other apps
-- [x] Desktop & Web: drag-and-drop file sending
-- [x] Desktop: paste file sending (zero-copy, Wayland-first)
-- [x] Web: paste file sending
-- [x] Auto image preview
-- [x] Red dot for unread messages
-- [x] Lazy-load history (scroll to trigger)
-- [x] Delete chat history
-- [x] Android: open file messages
-- [x] Smart file deduplication (reuse identical files, auto-rename on conflict)
-- [x] Offline message re-send on reconnect
-- [x] Clipboard image paste sending
-- [x] Delete offline users
-- [x] Clear chat history
-- [x] Android: status bar / navigation bar adaptation
-- [x] [LANClaw](https://github.com/cap153/LANClaw) streaming AI replies
-- [x] Model switching command (`/model`)
-- [x] New session command (`/new`)
-- [x] Manual discovery (IP / domain / hostname, cross-VLAN / WireGuard)
-- [x] UDP heartbeat auto-reply (cross-port / cross-subnet auto discovery)
-- [x] System notifications (desktop: PowerShell / notify-send, Web: Notification API, Android: native)
-- [x] Tray icon flash (unread notification, click to jump to latest)
-- [x] Notification toggle (tray right-click menu, desktop only)
-- [x] Manual file receive
-- [x] Android SAF persistable permissions + zero-copy FD cache dual-track
-- [x] Android SAF native file picker (`ACTION_OPEN_DOCUMENT` + `takePersistableUriPermission`)
-- [x] Real-time file transfer speed display
-- [x] Platform-standard config paths (Linux `~/.config/`, Windows `%APPDATA%`)
-- [x] i18n (auto-detect + manual switch + tray hot-reload)
-
-### 🚧 In Progress
-
-- [ ] Group chat
-- [ ] Better default icon
-
-## Project Structure
-
-```
-LANChat/
-├── src/                      # Frontend
-│   ├── css/
-│   │   ├── style.css        # Main stylesheet
-│   │   └── vscode.css       # VSCode theme
-│   ├── js/
-│   │   ├── api.js           # API wrapper (Tauri + HTTP dual backend)
-│   │   ├── app.js           # App logic
-│   │   └── ui.js            # UI interactions
-│   └── index.html           # Main page
-├── src-tauri/               # Backend (desktop + Web)
-│   ├── src/
-│   │   ├── main.rs          # Desktop Tauri entry
-│   │   ├── server_main.rs   # Web standalone entry
-│   │   ├── lib.rs           # Android entry
-│   │   ├── commands.rs      # Tauri commands
-│   │   ├── web_server.rs    # HTTP/WebSocket server
-│   │   ├── db.rs            # SQLite database logic
-│   │   ├── config_file.rs   # Config file read/write
-│   │   ├── peers.rs         # Online user manager
-│   │   ├── models.rs        # Data models
-│   │   ├── utils.rs         # Utilities
-│   │   └── network/         # Network module
-│   │       ├── discovery.rs # UDP device discovery
-│   │       └── messaging.rs # WebSocket messaging
-│   ├── capabilities/        # Tauri capability config
-│   ├── permissions/         # Custom command permissions
-│   └── Cargo.toml
-├── Makefile                 # One-click build
-└── README.md                # This file
-```
-
-## File Status Reference
-
-| Role         | Status Value                 | Display Text |
-|--------------|------------------------------|--------------|
-| **Sender**   | `status: "pending"`          | pending      |
-| **Sender**   | `file_status: "offering"`    | offering     |
-| **Sender**   | `file_status: "uploading"`   | xx MB/s      |
-| **Sender**   | `file_status: "sent"`        | (empty)      |
-| **Receiver** | `file_status: "offered"`     | offered      |
-| **Receiver** | `file_status: "invalid"`     | invalid      |
-| **Receiver** | `file_status: "downloading"` | xx MB/s      |
-| **Receiver** | `file_status: "accepted"`    | (empty)      |
-
-## Troubleshooting
-
-**Windows: missing `VCRUNTIME140.dll` / `VCRUNTIME140_1.dll`:**  
-[https://aka.ms/vs/17/release/vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)  
-[https://aka.ms/vs/17/release/vc_redist.x86.exe](https://aka.ms/vs/17/release/vc_redist.x86.exe)
-
-**Windows: WebView2 not installed:**  
-[https://developer.microsoft.com/en-us/microsoft-edge/webview2](https://developer.microsoft.com/en-us/microsoft-edge/webview2)
-
-**Online user sends messages but they show as `Pending` on my side:**  
-Disable mobile data / VPN and reconnect to WiFi.
-
-
-**NVIDIA graphics card not rendering correctly on Linux desktop:**  
-Add the environment variable `Exec=env __NV_DISABLE_EXPLICIT_SYNC=1 lanchat` to the desktop file.
-
-**Cross-VLAN / WireGuard:**  
-When devices are on different VLANs or connected via WireGuard, UDP broadcast won't cross subnets. Solution: use the **Add** panel to enter the peer's IP/domain/hostname with port. The system sends unicast heartbeats periodically (DNS resolution supported, 60s cache).
-
-> [!TIP]
-> Only one side needs to add the other. Upon receiving a heartbeat, the peer **auto-replies** with its own heartbeat, enabling mutual discovery without manual setup on both sides.
-> Reply heartbeats include a `|1` marker to prevent infinite loops.
-
-## Tech Stack
-
-- **Backend**: Rust + Tauri 2.0
-- **Frontend**: Vanilla HTML + CSS + JavaScript
-- **Database**: SQLite (sqlx)
-- **Network**: UDP broadcast/multicast + TCP/WebSocket + HTTP chunked upload
-- **Web Server**: Axum
-- **AI Bot**: [LANClaw](https://github.com/cap153/LANClaw) (separate process, driven by Pi RPC)
-
-## License
-
-MIT License
-
-## Acknowledgements
-
-- [Tauri](https://tauri.app/) - Cross-platform app framework
-- [Axum](https://github.com/tokio-rs/axum) - Web framework
-- [SQLx](https://github.com/launchbadge/sqlx) - Async SQL toolkit
-
-## Sponsor
-
-If you find this project helpful, feel free to buy me a coffee ☕️
-
-<details>
-  <summary><b>Click to reveal QR code (WeChat Pay)</b></summary>
-  <br />
-  <p align="center">
-    <img src=".github/wechat_sponsor.png" width="250" />
-    <br />
-  </p>
-  <p align="center">Your support is greatly appreciated!</p>
-</details>
+感谢原作者构建了这个项目的基础。

@@ -114,6 +114,17 @@ impl PeerManager {
         }
     }
 
+    /// 查询单个 peer 的快照。锁中毒或不存在时返回 `None`。
+    ///
+    /// 供心跳层的地址采纳策略使用：判断「该设备是否已有活跃地址」，
+    /// 从而决定是否忽略包内端口（见 `heartbeat::address_policy`）。
+    pub fn get_peer(&self, id: &str) -> Option<Peer> {
+        self.peers
+            .read()
+            .ok()
+            .and_then(|peers| peers.get(id).cloned())
+    }
+
     pub fn force_mark_offline(&self, id: &str) {
         let mut peers = self.peers.write().unwrap();
         if let Some(peer) = peers.get_mut(id) {

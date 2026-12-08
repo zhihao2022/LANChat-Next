@@ -94,6 +94,28 @@ pub enum ObserveOutcome {
     Failed(String),
 }
 
+impl ObserveOutcome {
+    /// 观测后该设备的信任状态。
+    ///
+    /// `Failed` 归为 [`TrustState::Tofu`]：数据库出错时我们**不知道**它是否被撤销，
+    /// 但心跳层仍应允许其上线并继续观察；真正的门禁在 TLS 握手与文件传输处，
+    /// 那两处会再次查询本表，不会因为这里的宽松而放行。
+    pub fn trust_state(&self) -> TrustState {
+        match self {
+            ObserveOutcome::FirstSeen | ObserveOutcome::Known | ObserveOutcome::Failed(_) => {
+                TrustState::Tofu
+            }
+            // 换钥与已撤销都不允许连接。
+            ObserveOutcome::KeyChanged { .. } | ObserveOutcome::StillRevoked => TrustState::Revoked,
+        }
+    }
+
+    /// 观测后是否允许与该设备通信。
+    pub fn allows_connection(&self) -> bool {
+        self.trust_state().allows_connection()
+    }
+}
+
 /// 判断 `device_id` 是否为合法格式（52 位大写 base32）。
 pub fn is_valid_peer_id(id: &str) -> bool {
     id.len() == crate::identity::DEVICE_ID_LEN

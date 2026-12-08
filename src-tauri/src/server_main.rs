@@ -30,21 +30,26 @@ async fn main() {
 
     // Step 3: 打开数据库
     println!("[Server Main] 正在初始化数据库...");
+    // 身份目录与数据库同目录，必须在 db_dir 被 move 进 init_db_standalone 前算出。
+    let identity_dir = db_dir
+        .clone()
+        .unwrap_or_else(|| lanchat::config_file::get_default_db_dir());
     let pool = lanchat::db::init_db_standalone(db_dir)
         .await
         .expect("数据库初始化失败");
 
-    // 从数据库读取用户名和 ID
+    // 从数据库读取用户名
     let my_name = lanchat::db::get_username(&pool)
         .await
         .unwrap_or_else(|_| "Web-User".to_string());
 
-    let my_id = lanchat::db::get_user_id(&pool)
-        .await
-        .expect("无法获取或生成用户 ID");
+    // 设备身份：与数据库放在同一目录（CLI 指定了 db_path 时跟随它）
+    let identity = Arc::new(
+        lanchat::identity::Identity::load_or_create(&identity_dir).expect("设备身份加载失败"),
+    );
 
     println!("[Server Main] 我的用户名: {}", my_name);
-    println!("[Server Main] 我的 ID: {}", my_id);
+    println!("[Server Main] 我的设备指纹: {}", identity.display_id());
 
     // Step 4: 若 --port 没传，读配置文件取 port
     let port: u16 = args
@@ -68,15 +73,15 @@ async fn main() {
     });
 
     // 2. 启动 UDP 监听
-    let listen_id = my_id.clone();
     let listen_name = my_name.clone();
     let peer_manager_clone = peer_manager.clone();
     let pool_for_discovery = pool.clone();
+    let identity_for_listen = identity.clone();
     tokio::spawn(async move {
         lanchat::network::discovery::start_listening(
-            port,
-            listen_id,
+            identity_for_listen,
             listen_name,
+            port,
             peer_manager_clone,
             pool_for_discovery,
         )
@@ -84,10 +89,11 @@ async fn main() {
     });
 
     // 3. 启动 UDP 广播
-    let announce_id = my_id.clone();
+    let identity_for_announce = identity.clone();
     let announce_pool = pool.clone();
     tokio::spawn(async move {
-        lanchat::network::discovery::start_announcing(port, announce_id, announce_pool).await;
+        lanchat::network::discovery::start_announcing(identity_for_announce, port, announce_pool)
+            .await;
     });
 
     println!("[Server Main] ========================================");

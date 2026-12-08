@@ -98,6 +98,16 @@ pub fn run() {
 
                 let my_id = db::get_user_id(&pool).await.expect("无法获取或生成用户 ID");
 
+                // 设备身份：Ed25519 私钥 + 自签证书，进程级单例。
+                // 放在数据库目录下，与运行时数据同处一个可写目录。
+                let identity = std::sync::Arc::new(
+                    crate::identity::Identity::load_or_create(
+                        &crate::config_file::get_default_db_dir(),
+                    )
+                    .expect("设备身份加载失败"),
+                );
+                println!("[Lib] 我的设备指纹: {}", identity.display_id());
+
                 // 读端口：Android 端走数据库，其他平台走配置文件
                 #[cfg(target_os = "android")]
                 let port: u16 = crate::db::get_port(&pool).await.unwrap_or(8888);
@@ -127,28 +137,28 @@ pub fn run() {
                 handle.manage(commands::TrayFlashState::default());
 
                 let h1 = handle.clone();
-                let id1 = my_id.clone();
                 let name1 = my_name.clone();
                 let peer_manager_clone = peer_manager.clone();
                 let pool_for_discovery = pool.clone();
+                let identity_for_listen = identity.clone();
                 tokio::spawn(async move {
                     println!("[Lib] 开启监听线程...");
                     network::discovery::start_listening(
-                        port,
-                        id1,
+                        identity_for_listen,
                         name1,
-                        Some(h1),
+                        port,
                         peer_manager_clone,
                         pool_for_discovery,
+                        Some(h1),
                     )
                     .await;
                 });
 
-                let id2 = my_id.clone();
                 let pool2 = pool.clone();
+                let identity_for_announce = identity.clone();
                 tokio::spawn(async move {
                     println!("[Lib] 开启广播线程...");
-                    network::discovery::start_announcing(port, id2, pool2).await;
+                    network::discovery::start_announcing(identity_for_announce, port, pool2).await;
                 });
 
                 // 启动 HTTP 服务器（用于接收文件和 WebSocket 消息）

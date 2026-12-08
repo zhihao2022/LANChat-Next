@@ -65,7 +65,7 @@
 
 **无修复版本、仅标记"停止维护"（记录，不再行动）**：`chrono 0.4.43`、`fxhash 0.2.1`、`pin-utils 0.1.0`、`unic-* 0.9.0`。均在间接依赖中，替换需上游动作。
 
-**许可核查**：全图无 GPL/AGPL/SSPL。`r-efi 5.3.0` 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 三选一（按 MIT/Apache 使用）；5 个 MPL-2.0 包（`cssparser`、`cssparser-macros`、`dtoa-short`、`option-ext`、`selectors`）为文件级 copyleft，静态链接合法，**但不得修改其源文件**。其余为 MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode-3.0。
+**许可核查**：全图无 GPL/AGPL/SSPL。`r-efi 5.3.0` 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 三选一（按 MIT/Apache 使用）；5 个 MPL-2.0 包（`cssparser`、`cssparser-macros`、`dtoa-short`、`option-ext`、`selectors`）为文件级弱 copyleft，静态链接合法，本项目仅链接使用、未修改其源码，故只需保留其许可证声明。其余为 MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode-3.0。（2026-12-07 更正：MPL-2.0 是文件级弱 copyleft，允许修改并分发，仅要求被修改文件本身继续以 MPL-2.0 公开。原句「不得修改其源文件」有误。）详见 `docs/LICENSE_STATUS.md` §5。
 
 ## 5. 修复顺序
 

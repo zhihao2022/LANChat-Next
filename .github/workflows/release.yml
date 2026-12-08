@@ -1,0 +1,256 @@
+# LANChat —— 发布（tag 触发）
+#
+# ⚠️ 发布前阻断项：本仓库**尚未确认 LICENSE**。
+#    README 与上游声明 MIT，但本仓库没有 LICENSE 文件，版权人与年份未确认
+#    （见 docs/LICENSE_STATUS.md，或 docs/DEVELOPMENT_PLAN.md §8 第 1 条）。
+#    在版权归属确认并补齐 LICENSE 之前，**不得**创建正式 tag、不得对外分发产物。
+#    本工作流先准备好，实际发布由项目所有者决定。
+#
+# 触发方式：
+#   - push 形如 v1.2.3 的 tag
+#   - 或手动 workflow_dispatch（可指定一个已存在的 tag；留空则只用默认分支构建，
+#     不上传 Release —— 手动构建不指定 tag 时只产出 artifact）
+#
+# 构建矩阵与 build.yml 保持一致，区别是：产出会挂到 GitHub Release 上。
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+    # 注意：tag 名必须与 src-tauri/Cargo.toml、src-tauri/tauri.conf.json 的
+    # version（当前 0.1.5）一致，否则安装包文件名与 Release 标签会对不上。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的 tag（例如 v0.1.5）。留空则只构建、不发布 Release。'
+        required: false
+        type: string
+
+permissions:
+  contents: write   # softprops/action-gh-release 需要写权限
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - id: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            bundles: nsis,msi
+          - id: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bundles: deb
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 保留完整历史（本项目维护上游提交历史）
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libwayland-dev \
+            pkg-config \
+            build-essential \
+            curl wget file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.id }}
+
+      - name: Install tauri-cli (prebuilt)
+        id: tauri_cli_prebuilt
+        uses: taiki-e/install-action@v2
+        continue-on-error: true
+        with:
+          tool: tauri-cli@^2
+
+      - name: Install tauri-cli (cargo fallback)
+        if: steps.tauri_cli_prebuilt.outcome != 'success'
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo tauri --version
+
+      - name: Build desktop binary
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat --features desktop --target ${{ matrix.target }}
+
+      - name: Build web server binary
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-web --features web --no-default-features --target ${{ matrix.target }}
+
+      - name: Package Windows installers
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Package Linux .deb
+        if: runner.os == 'Linux'
+        working-directory: src-tauri
+        run: cargo tauri build --bundles deb
+
+      - name: Stage artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
+          Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
+          Copy-Item -Path "$bundle/msi/*.msi" -Destination dist -Force
+          Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
+          }
+
+      - name: Stage artifacts (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -v src-tauri/target/release/lanchat      dist/lanchat-linux-x64
+          cp -v src-tauri/target/release/lanchat-web  dist/lanchat-web-linux-x64
+          cp -v src-tauri/target/release/bundle/deb/*.deb dist/
+          ls -l dist
+
+      - name: Generate SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "{0}  {1}" -f $hash, $f.Name
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Generate SHA-256 checksums (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | sort \
+            | xargs -r sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # 中间产物：即使 Release 上传失败，也能从这里取到文件
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanchat-release-${{ matrix.id }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    # 手动触发且未填 tag 时只构建、不发布
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+
+    steps:
+      # 每个平台的 artifact 解到各自的子目录（都含一个 SHA256SUMS.txt）。
+      # 不摊平，避免同名校验和文件互相覆盖。
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: lanchat-release-*
+
+      # 把所有产物摊平到 release-assets/，然后**重新**生成一份全局校验和。
+      # 不能直接拼接各平台的 SHA256SUMS.txt：那份是相对各自目录算的，
+      # 摊平后 `sha256sum -c` 找不到文件（实测报 "no properly formatted lines"）。
+      - name: Collect release assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # 先把清单写到文件，再用 while read 读取：写成管道的话 while 在子 shell 里，
+          # 其中的 exit 1 不会终止整个 step（实测发现的坑）。
+          find artifacts -mindepth 2 -type f ! -name 'SHA256SUMS.txt' -print0 > /tmp/assets.list
+
+          while IFS= read -r -d '' f; do
+            base=$(basename "$f")
+            if [ -e "release-assets/$base" ]; then
+              echo "ERROR: duplicate basename across platforms: $base" >&2
+              exit 1
+            fi
+            cp -v "$f" "release-assets/$base"
+          done < /tmp/assets.list
+
+          # 以摊平后的文件重新计算，保证 `sha256sum -c SHA256SUMS.txt` 可验证
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | sort | xargs -r sha256sum > SHA256SUMS.txt
+
+          echo "---- release-assets ----"
+          ls -l
+          echo "---- SHA256SUMS.txt ----"
+          cat SHA256SUMS.txt
+          # 自检：校验和必须能对得上
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # push tag 时用 tag；手动触发时用输入的 tag
+          tag_name: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          name: LANChat ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          draft: true          # 默认草稿：先人工核对产物与校验和，再点发布
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-assets/*
+          fail_on_unmatched_files: true
+
+# ---------------------------------------------------------------------------
+# 维护者备忘
+#
+# 1. 发布前检查清单（顺序不能颠倒）：
+#    a. 补齐 LICENSE 并确认版权人（docs/LICENSE_STATUS.md）—— 未解决前不要发布
+#    b. src-tauri/Cargo.toml 与 src-tauri/tauri.conf.json 两处 version 同步
+#    c. docs/PROGRESS.md 的 P0 修复状态（当前 s1~s7 未完成，见该文件）
+#    d. 本机跑一遍 `cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
+#
+# 2. 所有产物都必须附 SHA-256；发布时在 Release 正文里贴出校验和，
+#    并给出校验方法：Windows `Get-FileHash -Algorithm SHA256 .\LANChat_x.y.z_arm64-setup.exe`
+#
+# 3. 不向上游（https://github.com/cap153/LANChat）发 PR，本仓库是独立发布的下游 fork。
+#
+# 4. 签名：本工作流产出的安装包**未做代码签名**，Windows SmartScreen 会拦截，
+#    用户需要手动选择"仍要运行"。代码签名证书属于发布阻断项之外的独立议题。
+# ---------------------------------------------------------------------------
