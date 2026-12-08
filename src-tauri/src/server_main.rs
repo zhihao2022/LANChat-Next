@@ -50,6 +50,8 @@ async fn main() {
 
     println!("[Server Main] 我的用户名: {}", my_name);
     println!("[Server Main] 我的设备指纹: {}", identity.display_id());
+    // S5：设置进程级身份单例，供 WS 认证帧构造使用。
+    let _ = lanchat::identity::set_global(identity.clone());
 
     // Step 4: 若 --port 没传，读配置文件取 port
     let port: u16 = args
@@ -68,8 +70,16 @@ async fn main() {
     // 1. 启动 Web 服务 (TCP)
     let pool_clone = pool.clone();
     let peer_manager_clone = peer_manager.clone();
+    let identity_for_server = identity.clone();
     tokio::spawn(async move {
-        lanchat::web_server::start_server(port, port, pool_clone, peer_manager_clone).await;
+        lanchat::web_server::start_server(
+            port,
+            port,
+            pool_clone,
+            peer_manager_clone,
+            identity_for_server,
+        )
+        .await;
     });
 
     // 2. 启动 UDP 监听

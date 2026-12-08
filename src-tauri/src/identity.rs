@@ -28,6 +28,7 @@
 //! HTTP 响应或崩溃报告。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
@@ -217,6 +218,26 @@ impl std::fmt::Debug for Identity {
             .field("cert_len", &self.cert_der.len())
             .finish_non_exhaustive()
     }
+}
+
+// ── 进程级身份单例 ───────────────────────────────────────────────────────────
+//
+// 消息发送等代码路径（如 `send_json_via_ws`）没有 Identity 参数，但发 WS
+// 消息前必须先发一帧签名认证帧。三个入口在启动阶段设置一次全局身份，之后
+// 各处通过 `global()` 读取。`OnceLock` 保证只写一次，读取无需加锁。
+
+static GLOBAL_IDENTITY: OnceLock<Arc<Identity>> = OnceLock::new();
+
+/// 设置进程级身份单例。仅应在三个入口的启动阶段调用一次。
+///
+/// 重复调用会被 `OnceLock` 忽略（返回 Err），不会覆盖已设置的身份。
+pub fn set_global(identity: Arc<Identity>) -> Result<(), Arc<Identity>> {
+    GLOBAL_IDENTITY.set(identity)
+}
+
+/// 读取进程级身份单例。启动阶段尚未设置时返回 None。
+pub fn global() -> Option<&'static Arc<Identity>> {
+    GLOBAL_IDENTITY.get()
 }
 
 // ── rcgen 桥接：把 ed25519-dalek 的密钥交给 rcgen 签证书 ─────────────────

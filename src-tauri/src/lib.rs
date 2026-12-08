@@ -12,6 +12,7 @@ use tauri::AppHandle;
 pub static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
 pub mod android_fd;
+pub mod auth;
 pub mod config_file;
 pub mod db;
 pub mod heartbeat;
@@ -107,6 +108,8 @@ pub fn run() {
                     .expect("设备身份加载失败"),
                 );
                 println!("[Lib] 我的设备指纹: {}", identity.display_id());
+                // S5：设置进程级身份单例，供 WS 认证帧构造使用。
+                let _ = crate::identity::set_global(identity.clone());
 
                 // 读端口：Android 端走数据库，其他平台走配置文件
                 #[cfg(target_os = "android")]
@@ -172,6 +175,7 @@ pub fn run() {
                         port,
                         pool_clone,
                         peer_manager_clone,
+                        identity.clone(),
                         Some(handle_clone),
                     )
                     .await;

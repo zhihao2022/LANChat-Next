@@ -1,11 +1,11 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-08（S4 完成）。
+> 最后更新：2026-12-08（S5 完成）。
 
 ## 当前阶段
 
-**阶段：S4 已完成，下一步 S5（控制面与对等面分离 + 认证授权）。**
+**阶段：S5 已完成，下一步 S6（TLS rustls mTLS + 指纹 pinning + HTTPS/WSS）。**
 
 ## 计划总览（可自主调整顺序）
 
@@ -16,7 +16,7 @@
 | S2 | XSS、CSP、Tauri IPC 权限、移除 PowerShell | 已完成（6fb8df1） |
 | S3 | Ed25519 身份基础设施 + TOFU 信任表 | 已完成（4dab07e、7dcbae2） |
 | S4 | 心跳 v2 验签、防重放、接入真实发现循环、移除明文回退 | 已完成（9cbd2fd、d22ba37） |
-| S5 | 控制面与对等面分离 + 认证授权 | 待开始 |
+| S5 | 控制面与对等面分离 + 认证授权 | 已完成（本会话，见下） |
 | S6 | TLS（rustls mTLS + 指纹 pinning） | 待开始 |
 | S7 | 文件传输授权绑定 | 待开始 |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 待开始 |
@@ -24,6 +24,7 @@
 
 ## 已完成
 
+- **S5（本会话，待提交）**：`auth.rs` 新增 WS 签名认证帧（`build_ws_auth` / `verify_ws_auth` / `bind_identity` / 会话令牌 / 常量时间比较，4 单测）；`web_server.rs` 路由拆三段（public / UI / peer），UI 面 middleware 强制「回环或显式开启 LAN Web」+ 会话 Cookie（`HttpOnly; SameSite=Strict`），移除 CORS `Any`，`/api/login` 走口令下发 Cookie；WS 升级校验 `Origin` 必须与 `Host` 同源，首帧必须签名认证帧，业务帧 `from_id` 用已认证身份覆盖（防冒充）；`send_json_via_ws` 先发认证帧再发业务帧（进程级 `identity::global()` 单例，三入口启动注入）；补 3 项 S5 回归测试。测试 80 passed / fmt 干净 / clippy 干净（desktop + web 双配置 check 通过）。
 - **S4（d22ba37，本会话）**：`discovery.rs` 合并桌面/Web 两套发现循环为单一 `handle_heartbeat`：验签（`heartbeat::parse_and_verify`）→ TOFU 写表（`trust::observe`，同 id 换钥/撤销直接拒）→ 地址采纳策略（已有连接忽略包内端口，防重放劫持）→ 入库 → 必要时应答（reply 标记被签名覆盖，不会对答风暴）。三入口（main.rs / lib.rs / server_main.rs）统一构造 `Arc<Identity>` 并注入；移除 v1 明文发现路径。修复 web feature 下 `resend_pending_messages` 缺参编译错误。`identity.rs` 抽出 `spki_sha256_of_public_key`；`trust.rs` 新增 `ObserveOutcome::trust_state/allows_connection`。新增 `#[allow(clippy::too_many_arguments)]` 于 `handle_heartbeat`。
 - **S4 前置（9cbd2fd）**：UDP 心跳 v2 签名报文与防重放（nonce 缓存、时间窗口、公钥与 device_id 绑定）。
 - **S3**：`identity.rs`（4dab07e，Ed25519 身份 + 自签证书 + SPKI 指纹一致性测试）、`trust.rs`（7dcbae2，TOFU 状态机 + 换钥即撤销）。
@@ -47,12 +48,14 @@
 
 - `cargo check --all-targets`（desktop）：通过。
 - `cargo check --no-default-features --features web --bin lanchat-web`：通过。
-- `cargo test`：**73 passed; 0 failed**（identity / trust / heartbeat / pathsafe 等模块回归用例）。
+- `cargo test`：**80 passed; 0 failed**（identity / trust / heartbeat / pathsafe / auth / web_server 等模块回归用例）。
 - `cargo fmt --check`：干净。
 - `cargo clippy --all-targets -- -D warnings`：干净。
+- `cargo check --all-targets`（desktop）：通过；`cargo check --all-targets --no-default-features --features web`：通过。
 
 ## Git 提交记录（本轮会话之前 + 本轮）
 
+- （待提交）feat(security): S5 控制面与对等面分离 + WS 签名认证（本会话）
 - d22ba37 feat(security): S4 心跳 v2 接入真实发现循环，移除明文回退（本会话）
 - 9cbd2fd feat(heartbeat): UDP 心跳 v2 签名报文与防重放
 - 7dcbae2 feat(trust): TOFU 对端身份表与换钥即撤销状态机
@@ -72,8 +75,8 @@
 - 构建：`cd src-tauri && cargo build --release --bin lanchat --features desktop`
 - Web：`cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features`
 - ARM64：`cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
-- 质量门禁现况：fmt 干净 / clippy 干净 / test 73 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
-- **下一步恢复点**：S5 —— 控制面（Web/HTTP 管理接口）与对等面分离，所有 `/api/*`、`/ws`、文件请求接入认证授权（基于 S3 身份 + S4 TOFU + 设备 pinning）。先读 `docs/DEVELOPMENT_PLAN.md` S5 段与 `src-tauri/src/web_server.rs`（最大文件，改动前先读），找到路由注册处与当前无认证入口。
+- 质量门禁现况：fmt 干净 / clippy 干净 / test 80 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
+- **下一步恢复点**：S6 —— 全平台切 `rustls`（≥0.23.48），双向 TLS + SPKI 指纹 pinning（自定义 `ServerCertVerifier`/`ClientCertVerifier`，握手后比对 SHA256(SPKI) 与已固定值），`ws://`→`wss://`、裸 TCP 包 `tokio-rustls`，HTTP 上传/下载走 HTTPS。先读 `docs/DEVELOPMENT_PLAN.md` S6 段与 `docs/DEVICE_AUTH_DESIGN.md` §3，再动 `messaging.rs` / `web_server.rs` / 三入口。注意：`Cargo.toml` 依赖变更须重跑 `cargo audit`。
 
 ## 开放决策（来自 AGENTS.md / DEVELOPMENT_PLAN.md）
 
@@ -85,3 +88,4 @@
 
 - 2026-12-07：初始化本文档，开始 S1。
 - 2026-12-08：更新至 S4 完成（d22ba37），记录测试 73 passed / fmt+clippy 干净、三入口集成、环境坑与 S5 恢复点。
+- 2026-12-08：更新至 S5 完成（本会话），记录测试 80 passed / fmt+clippy 干净 / 双配置 check 通过、S6 恢复点。

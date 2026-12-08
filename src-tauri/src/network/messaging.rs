@@ -166,12 +166,28 @@ async fn send_via_tcp(peer_addr: &str, message: TextMessage) -> Result<(), Strin
 }
 
 /// 发送任意 JSON 负载到对方的 WebSocket（用于 file_offer / file_request 等自定义协议）
+///
+/// S5：对端 WS 入口强制要求首帧为签名认证帧（见 `auth::verify_ws_auth`），
+/// 因此这里在业务 JSON 之前先发一帧 `build_ws_auth` 生成的认证帧。
+/// 身份未初始化（如极早期启动）时返回错误，不静默降级为明文帧。
 pub async fn send_json_via_ws(peer_addr: &str, json: &str) -> Result<(), String> {
+    let identity = crate::identity::global()
+        .ok_or_else(|| "设备身份尚未初始化，无法发送认证 WS 消息".to_string())?;
+    let auth_frame = crate::auth::build_ws_auth(identity)
+        .map_err(|e| format!("构造 WS 认证帧失败: {}", e))?
+        .to_string();
+
     let ws_url = format!("ws://{}/ws", peer_addr);
     match tokio_tungstenite::connect_async(&ws_url).await {
         Ok((mut ws_stream, _)) => {
             use futures_util::SinkExt;
             use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+            // 第一帧：签名认证帧
+            ws_stream
+                .send(WsMessage::Text(auth_frame))
+                .await
+                .map_err(|e| format!("发送 WS 认证帧失败: {}", e))?;
+            // 第二帧：业务负载
             ws_stream
                 .send(WsMessage::Text(json.to_string()))
                 .await

@@ -274,6 +274,8 @@ fn main() {
                 .expect("设备身份加载失败"),
             );
             println!("[Main] 我的设备指纹: {}", identity.display_id());
+            // S5：设置进程级身份单例，供 WS 认证帧构造使用。
+            let _ = lanchat::identity::set_global(identity.clone());
 
             // 在 Tokio runtime 上下文中启动后台线程
             tauri::async_runtime::block_on(async {
@@ -317,6 +319,7 @@ fn main() {
                         port,
                         pool_clone,
                         peer_manager_clone,
+                        identity.clone(),
                         Some(handle_clone),
                     )
                     .await;

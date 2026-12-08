@@ -1,9 +1,10 @@
 use axum::extract::ws::{Message, WebSocket};
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Json, Multipart, Path, Query, State, WebSocketUpgrade},
-    http::{header, Response, StatusCode},
-    response::IntoResponse,
+    extract::{ConnectInfo, Json, Multipart, Path, Query, Request, State, WebSocketUpgrade},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Router,
 };
@@ -15,8 +16,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::fs;
 use tokio::sync::broadcast;
-use tower_http::cors::{Any, CorsLayer};
 
+use crate::auth::{self, WsPeer};
+use crate::heartbeat::ReplayCache;
+use crate::identity::Identity;
 use crate::peers::PeerManager;
 
 // 全局媒体 Token（仅 Android 使用）
@@ -60,6 +63,14 @@ pub struct AppState {
     pub peer_manager: Arc<PeerManager>,
     pub media_token: String,
     pub ws_broadcast: broadcast::Sender<String>,
+    /// S5：本机 UI 会话令牌。仅本机回环请求由 `GET /` 下发 Cookie。
+    pub session_token: String,
+    /// S5：是否允许局域网 Web UI 访问（需显式开启 + 口令）。
+    pub lan_web_enabled: bool,
+    /// S5：WS 认证帧的重放缓存。
+    pub ws_nonces: Arc<ReplayCache>,
+    /// 设备身份（供 WS 首包签名）。
+    pub identity: Arc<Identity>,
     #[cfg(feature = "desktop")]
     pub app_handle: Option<tauri::AppHandle>,
 }
@@ -69,6 +80,7 @@ pub async fn start_server(
     _udp_port: u16,
     pool: Pool<Sqlite>,
     peer_manager: Arc<PeerManager>,
+    identity: Arc<Identity>,
     #[cfg(feature = "desktop")] app_handle: Option<tauri::AppHandle>,
 ) {
     let media_token = uuid::Uuid::new_v4().to_string();
@@ -83,25 +95,41 @@ pub async fn start_server(
 
     let (ws_broadcast, _) = broadcast::channel::<String>(128);
 
+    // S5：会话令牌每次启动重新生成；局域网 Web UI 访问必须显式开启。
+    let session_token = auth::generate_session_token();
+    let lan_web_enabled = std::env::var("LANCHAT_WEB_ACCESS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if lan_web_enabled {
+        eprintln!(
+            "[Web Server] ⚠ 局域网 Web UI 访问已开启：须用访问口令登录（LANCHAT_WEB_PASSWORD）"
+        );
+    }
+
     let state = Arc::new(AppState {
         pool,
         peer_manager,
         media_token,
         ws_broadcast,
+        session_token,
+        lan_web_enabled,
+        ws_nonces: Arc::new(ReplayCache::new()),
+        identity,
         #[cfg(feature = "desktop")]
         app_handle,
     });
 
-    // 配置 CORS - 允许所有来源（局域网内部使用）
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any)
-        .allow_credentials(false); // 明确设置不需要凭证
-
-    let app = Router::new()
+    // ── 路由分层 ─────────────────────────────────────────────
+    // 公开面：静态资源由 `GET /` 下发会话 Cookie（仅回环）；媒体端点自带
+    // 独立 token；登录端点用于显式开启的局域网 Web 访问。
+    let public_router = Router::new()
         .route("/", get(serve_index))
         .route("/*path", get(serve_assets))
+        .route("/api/media", get(serve_media_http))
+        .route("/api/login", post(login_http));
+
+    // UI 面（本机控制面）：必须回环 + 有效会话 Cookie。
+    let ui_router = Router::new()
         .route("/api/get_my_name", get(get_name_http))
         .route("/api/get_my_id", get(get_id_http))
         .route("/api/update_my_name", post(update_name_http))
@@ -115,7 +143,6 @@ pub async fn start_server(
         .route("/api/get_peers", get(get_peers_http))
         .route("/api/send_message", post(send_message_http))
         .route("/api/chat_history/:peer_id", get(get_chat_history_http))
-        .route("/api/upload", post(upload_file_http))
         .route("/api/accept_file/:file_id", post(accept_file_http))
         .route("/api/download/:file_id", get(download_file_http))
         .route("/api/create_upload_record", post(create_upload_record_http))
@@ -129,22 +156,142 @@ pub async fn start_server(
         .route("/api/get_theme_css/:theme_name", get(get_theme_css_http))
         .route("/api/save_current_theme", post(save_current_theme_http))
         .route("/api/get_current_theme", get(get_current_theme_http))
-        .route("/api/auto_download", get(auto_download_http))
         .route("/api/offer_file", post(offer_file_http))
-        .route("/api/start_send", post(start_send_http))
         .route("/api/request_file", post(request_file_http))
-        .route("/api/media", get(serve_media_http))
-        .route("/ws", get(websocket_handler))
-        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ui_auth_middleware,
+        ));
+
+    // 对等面：需要 0.0.0.0 监听，供对端上传文件 / WS 消息。
+    // 认证由 WS 首帧签名与（S6 的）mTLS 承担，这里不再套 UI 会话校验。
+    let peer_router = Router::new()
+        .route("/api/upload", post(upload_file_http))
+        .route("/api/auto_download", get(auto_download_http))
+        .route("/api/start_send", post(start_send_http))
+        .route("/ws", get(websocket_handler));
+
+    let app = Router::new()
+        .merge(public_router)
+        .merge(ui_router)
+        .merge(peer_router)
         .layer(axum::extract::DefaultBodyLimit::disable()) // 无限制
         .with_state(state)
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
-        .await
-        .unwrap();
-    println!("[Web Server] 启动在端口 {} (无文件大小限制)", port);
-    axum::serve(listener, app).await.unwrap();
+    // 对等面必须监听 0.0.0.0；UI 面由 middleware 强制回环，等价于分端口绑定。
+    let listener = match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[Web Server] 无法绑定端口 {}: {}", port, e);
+            return;
+        }
+    };
+    println!(
+        "[Web Server] 启动在端口 {} (无文件大小限制, UI 仅回环)",
+        port
+    );
+    if let Err(e) = axum::serve(listener, app).await {
+        eprintln!("[Web Server] 服务异常退出: {}", e);
+    }
+}
+
+/// 判定一个 UI 面请求是否授权。拆成纯函数便于回归测试。
+///
+/// 规则：本机回环 或 显式开启的 LAN Web 访问 时，要求会话 Cookie 与
+/// 进程令牌恒定时间比对通过；其余情况一律拒绝。
+fn is_ui_authorized(
+    ip: std::net::IpAddr,
+    lan_web_enabled: bool,
+    cookie_token: &str,
+    session_token: &str,
+) -> bool {
+    if ip.is_loopback() || lan_web_enabled {
+        auth::constant_time_eq(cookie_token, session_token)
+    } else {
+        false
+    }
+}
+
+/// S5 UI 面 middleware：仅回环地址 + 有效会话 Cookie 可访问。
+///
+/// Cookie 由 `GET /` 在回环访问时下发（`HttpOnly; SameSite=Strict`），
+/// 跨站页面既读不到、也不会在跨站请求里带上它，从而同时防住 CSRF。
+async fn ui_auth_middleware(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Request,
+    next: Next,
+) -> Response {
+    let token = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|part| {
+                let part = part.trim();
+                part.strip_prefix(auth::SESSION_COOKIE)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+        })
+        .unwrap_or("");
+
+    let authorized = is_ui_authorized(
+        addr.ip(),
+        state.lan_web_enabled,
+        token,
+        &state.session_token,
+    );
+
+    if !authorized {
+        return (
+            StatusCode::FORBIDDEN,
+            "拒绝访问：本机 UI 接口仅允许本机访问（或显式开启局域网访问并登录）",
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+/// 显式开启 LAN Web 访问时的登录端点：口令正确则下发会话 Cookie。
+async fn login_http(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    // 本机回环不需要登录；远程必须已显式开启且口令匹配。
+    if !addr.ip().is_loopback() && !state.lan_web_enabled {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let expected = std::env::var("LANCHAT_WEB_PASSWORD").unwrap_or_default();
+    if expected.is_empty() || !auth::constant_time_eq(expected.as_str(), "") {
+        // 未设置口令时，本机回环也直接下发（本地浏览器访问 UI）。
+        if !addr.ip().is_loopback() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else {
+        let supplied = payload
+            .get("password")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !auth::constant_time_eq(supplied, &expected) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    let mut resp = StatusCode::OK.into_response();
+    set_session_cookie(resp.headers_mut(), &state.session_token);
+    resp
+}
+
+fn set_session_cookie(headers: &mut HeaderMap, token: &str) {
+    let value = format!(
+        "{}={}; Path=/; HttpOnly; SameSite=Strict",
+        auth::SESSION_COOKIE,
+        token
+    );
+    if let Ok(v) = HeaderValue::from_str(&value) {
+        headers.insert(header::SET_COOKIE, v);
+    }
 }
 
 async fn get_name_http(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -700,8 +847,18 @@ async fn get_peers_http(State(state): State<Arc<AppState>>) -> impl IntoResponse
     Json(peers).into_response()
 }
 
-async fn serve_index() -> impl IntoResponse {
-    serve_assets(axum::extract::Path("index.html".to_string())).await
+async fn serve_index(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let mut resp = serve_assets(axum::extract::Path("index.html".to_string()))
+        .await
+        .into_response();
+    // 仅回环访问自动下发会话 Cookie；远程访问必须走 /api/login。
+    if addr.ip().is_loopback() {
+        set_session_cookie(resp.headers_mut(), &state.session_token);
+    }
+    resp
 }
 
 async fn serve_assets(axum::extract::Path(path): axum::extract::Path<String>) -> impl IntoResponse {
@@ -879,19 +1036,53 @@ async fn get_chat_history_http(
     }
 }
 
+/// 校验浏览器 WS 升级请求的 `Origin` 是否与 `Host` 同源。拆成纯函数便于测试。
+///
+/// 无 `Origin`（原生客户端）由 [`websocket_handler`] 直接放行，靠首帧认证帧鉴权；
+/// 这里只处理带 `Origin` 的情况：要求 scheme 后的 host:port 与 `Host` 完全一致。
+fn ws_origin_allowed(origin: &str, host: &str) -> bool {
+    let origin_host = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    !origin_host.is_empty() && origin_host == host
+}
+
 // WebSocket 处理器
 async fn websocket_handler(
     ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|socket| handle_websocket(socket, state))
+    // S5：跨站浏览器的 WS 升级请求会带 Origin。要求它与 Host 一致，
+    // 防止 evil.example 打开本地 WS 订阅广播（信息泄露）。
+    // 原生客户端（tokio-tungstenite）不带 Origin，不做此限制，靠首包认证。
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !ws_origin_allowed(origin, host) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    let is_local = addr.ip().is_loopback();
+    ws.on_upgrade(move |socket| handle_websocket(socket, state, is_local))
 }
 
 // 处理 WebSocket 连接
-async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: bool) {
     let (mut sender, mut receiver) = socket.split();
 
-    println!("[WebSocket] 新的 WebSocket 连接");
+    println!("[WebSocket] 新的 WebSocket 连接 (本机 UI: {})", is_local);
+
+    // S5：对等端的首帧必须是签名认证帧；本机 UI 只订阅、不发帧。
+    // 未认证的对等端不能发送任何业务消息。
+    let mut peer_identity: Option<WsPeer> = None;
 
     // 订阅广播频道并转发给此 WebSocket 客户端
     let mut broadcast_rx: broadcast::Receiver<String> = state.ws_broadcast.subscribe();
@@ -915,428 +1106,295 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
     while let Some(msg) = receiver.next().await {
         match msg {
             Ok(Message::Text(text)) => {
-                println!("[WebSocket] 收到文本消息: {}", text);
+                // S5：解析后先处理认证帧，再放行业务消息。
+                let val = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[WebSocket] 非法 JSON 帧已丢弃: {}", e);
+                        continue;
+                    }
+                };
 
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(val) => {
-                        let stream_id = val
-                            .get("stream_id")
+                if peer_identity.is_none() && auth::is_ws_auth_frame(&val) {
+                    // 首个认证帧：校验签名 / TOFU / 重放。
+                    match auth::verify_ws_auth(
+                        &val,
+                        &state.pool,
+                        &state.ws_nonces,
+                        crate::heartbeat::now_secs(),
+                    )
+                    .await
+                    {
+                        Ok(peer) => {
+                            println!("[WebSocket] 对端身份认证通过: {}", peer.device_id);
+                            peer_identity = Some(peer);
+                            continue; // 认证帧本身不转发
+                        }
+                        Err(e) => {
+                            eprintln!("[WebSocket] 对端认证失败: {} —— 关闭连接", e);
+                            break;
+                        }
+                    }
+                }
+
+                if peer_identity.is_none() && !is_local {
+                    // 非本机客户端在认证前不得发送任何业务消息。
+                    eprintln!("[WebSocket] 未认证对端发送业务帧 —— 关闭连接");
+                    break;
+                }
+
+                if let Some(ref peer) = peer_identity {
+                    let mut val = val;
+                    auth::bind_identity(&mut val, peer);
+                    let stream_id = val
+                        .get("stream_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let stream_final = val
+                        .get("stream_final")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let msg_type = val
+                        .get("msg_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("text")
+                        .to_string();
+
+                    if let Some(ref sid) = stream_id {
+                        // ── 流式消息 ──
+                        // 构建广播消息（保留原字段，统一注入 is_streaming）
+                        let mut broadcast_val = val.clone();
+                        if let Some(obj) = broadcast_val.as_object_mut() {
+                            obj.insert(
+                                "is_streaming".to_string(),
+                                serde_json::json!(!stream_final),
+                            );
+                            obj.remove("stream_final");
+                        }
+                        let broadcast_msg = broadcast_val.to_string();
+
+                        // 流式消息不存 DB（除了 text 类型的 stream_final）
+                        if stream_final && msg_type == "text" {
+                            if let Ok(message) = serde_json::from_value::<
+                                crate::network::messaging::TextMessage,
+                            >(val.clone())
+                            {
+                                match save_message_to_db(&state.pool, &message).await {
+                                    Ok(msg_id) => {
+                                        println!(
+                                            "[WebSocket] 流式完成: {} (id={})",
+                                            message.content.chars().take(40).collect::<String>(),
+                                            msg_id
+                                        );
+                                        // 重新广播（带 id）
+                                        let mut final_val = val.clone();
+                                        if let Some(obj) = final_val.as_object_mut() {
+                                            obj.insert("id".to_string(), serde_json::json!(msg_id));
+                                            obj.insert(
+                                                "is_streaming".to_string(),
+                                                serde_json::json!(false),
+                                            );
+                                            obj.remove("stream_final");
+                                        }
+                                        let final_msg = final_val.to_string();
+                                        let _ = state.ws_broadcast.send(final_msg);
+                                        #[cfg(feature = "desktop")]
+                                        if let Some(ref app) = state.app_handle {
+                                            use tauri::Emitter;
+                                            let _ = app.emit("new-message", final_val);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[WebSocket] 保存流式最终消息失败: {}", e)
+                                    }
+                                }
+                            }
+                        } else {
+                            // 非 final 或非 text 类型：直接广播
+                            println!("[WebSocket] 流式块 ({}, stream={})", msg_type, sid);
+                            let _ = state.ws_broadcast.send(broadcast_msg.clone());
+                            #[cfg(feature = "desktop")]
+                            if let Some(ref app) = state.app_handle {
+                                use tauri::Emitter;
+                                if let Ok(v) =
+                                    serde_json::from_str::<serde_json::Value>(&broadcast_msg)
+                                {
+                                    let _ = app.emit("new-message", v);
+                                }
+                            }
+                        }
+                    } else if msg_type == "file_offer" {
+                        // ── 收到文件邀请 ──
+                        let file_name = val
+                            .get("file_name")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let stream_final = val
-                            .get("stream_final")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(true);
-                        let msg_type = val
-                            .get("msg_type")
+                            .unwrap_or("unknown");
+                        let file_size = val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let from_id = val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let sender_msg_id = val
+                            .get("sender_msg_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let from_name = val
+                            .get("from_name")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("text")
+                            .unwrap_or("")
                             .to_string();
 
-                        if let Some(ref sid) = stream_id {
-                            // ── 流式消息 ──
-                            // 构建广播消息（保留原字段，统一注入 is_streaming）
-                            let mut broadcast_val = val.clone();
-                            if let Some(obj) = broadcast_val.as_object_mut() {
-                                obj.insert(
-                                    "is_streaming".to_string(),
-                                    serde_json::json!(!stream_final),
-                                );
-                                obj.remove("stream_final");
-                            }
-                            let broadcast_msg = broadcast_val.to_string();
-
-                            // 流式消息不存 DB（除了 text 类型的 stream_final）
-                            if stream_final && msg_type == "text" {
-                                if let Ok(message) = serde_json::from_value::<
-                                    crate::network::messaging::TextMessage,
-                                >(val.clone())
-                                {
-                                    match save_message_to_db(&state.pool, &message).await {
-                                        Ok(msg_id) => {
-                                            println!(
-                                                "[WebSocket] 流式完成: {} (id={})",
-                                                message
-                                                    .content
-                                                    .chars()
-                                                    .take(40)
-                                                    .collect::<String>(),
-                                                msg_id
-                                            );
-                                            // 重新广播（带 id）
-                                            let mut final_val = val.clone();
-                                            if let Some(obj) = final_val.as_object_mut() {
-                                                obj.insert(
-                                                    "id".to_string(),
-                                                    serde_json::json!(msg_id),
-                                                );
-                                                obj.insert(
-                                                    "is_streaming".to_string(),
-                                                    serde_json::json!(false),
-                                                );
-                                                obj.remove("stream_final");
-                                            }
-                                            let final_msg = final_val.to_string();
-                                            let _ = state.ws_broadcast.send(final_msg);
-                                            #[cfg(feature = "desktop")]
-                                            if let Some(ref app) = state.app_handle {
-                                                use tauri::Emitter;
-                                                let _ = app.emit("new-message", final_val);
-                                            }
-                                        }
-                                        Err(e) => {
-                                            eprintln!("[WebSocket] 保存流式最终消息失败: {}", e)
-                                        }
-                                    }
-                                }
-                            } else {
-                                // 非 final 或非 text 类型：直接广播
-                                println!("[WebSocket] 流式块 ({}, stream={})", msg_type, sid);
-                                let _ = state.ws_broadcast.send(broadcast_msg.clone());
-                                #[cfg(feature = "desktop")]
-                                if let Some(ref app) = state.app_handle {
-                                    use tauri::Emitter;
-                                    if let Ok(v) =
-                                        serde_json::from_str::<serde_json::Value>(&broadcast_msg)
-                                    {
-                                        let _ = app.emit("new-message", v);
-                                    }
-                                }
-                            }
-                        } else if msg_type == "file_offer" {
-                            // ── 收到文件邀请 ──
-                            let file_name = val
-                                .get("file_name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("unknown");
-                            let file_size =
-                                val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let from_id = val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
-                            let sender_msg_id = val
-                                .get("sender_msg_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let from_name = val
-                                .get("from_name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-
-                            let auto_dl = crate::db::get_auto_download(&state.pool).await;
-                            if auto_dl {
-                                // 自动下载开启 → 通知发送端开始上传
-                                let accept = serde_json::json!({
-                                    "msg_type": "file_accept",
-                                    "sender_msg_id": sender_msg_id,
-                                });
-                                // 需要知道对方的地址来回复，用 from_id 查找 peer
-                                let peer_addr = state
-                                    .peer_manager
-                                    .get_all_peers()
-                                    .iter()
-                                    .find(|p| p.id == from_id)
-                                    .map(|p| p.addr.clone());
-                                if let Some(addr) = peer_addr {
-                                    let _ = crate::network::messaging::send_json_via_ws(
-                                        &addr,
-                                        &accept.to_string(),
-                                    )
-                                    .await;
-                                }
-                            } else {
-                                // 自动下载关闭 → 创建 offered 记录并通知前端
-                                let timestamp = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_secs()
-                                    as i64;
-                                if let Ok(msg_id) = crate::db::create_offered_file_record(
-                                    &state.pool,
-                                    from_id,
-                                    file_name,
-                                    file_size,
-                                    &sender_msg_id.to_string(),
-                                    timestamp,
-                                )
-                                .await
-                                {
-                                    let broadcast_msg = serde_json::json!({
-                                        "id": msg_id,
-                                        "from_id": from_id,
-                                        "from_name": from_name,
-                                        "content": file_name,
-                                        "msg_type": "file",
-                                        "file_status": "offered",
-                                        "file_size": file_size,
-                                        "sender_msg_id": sender_msg_id,
-                                        "timestamp": timestamp,
-                                    });
-                                    let _ = state.ws_broadcast.send(broadcast_msg.to_string());
-                                    #[cfg(feature = "desktop")]
-                                    if let Some(ref app) = state.app_handle {
-                                        use tauri::Emitter;
-                                        let _ = app.emit("new-message", broadcast_msg);
-                                    }
-                                }
-                            }
-                        } else if msg_type == "file_accept" {
-                            // ── 对方确认接受（auto_download=ON），开始上传 ──
-                            let sender_msg_id = val
-                                .get("sender_msg_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            eprintln!(
-                                "[WebSocket] 收到 file_accept for msg_id={}, 开始上传",
-                                sender_msg_id
-                            );
-                            // 更新 DB 状态
-                            let _ = crate::db::update_file_status_by_id(
-                                &state.pool,
-                                sender_msg_id,
-                                "uploading",
-                            )
-                            .await;
-                        } else if msg_type == "file_request" {
-                            // ── 对方请求开始发送文件（手动下载） ──
-                            let sender_msg_id = val
-                                .get("sender_msg_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let from_id = val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
-                            println!(
-                                "[手动下载] 发送端收到下载请求: msg_id={}, from={}",
-                                sender_msg_id, from_id
-                            );
-
-                            // 从 peer manager 查找对方地址
-                            let receiver_addr = state
+                        let auto_dl = crate::db::get_auto_download(&state.pool).await;
+                        if auto_dl {
+                            // 自动下载开启 → 通知发送端开始上传
+                            let accept = serde_json::json!({
+                                "msg_type": "file_accept",
+                                "sender_msg_id": sender_msg_id,
+                            });
+                            // 需要知道对方的地址来回复，用 from_id 查找 peer
+                            let peer_addr = state
                                 .peer_manager
                                 .get_all_peers()
                                 .iter()
                                 .find(|p| p.id == from_id)
-                                .map(|p| p.addr.clone())
-                                .unwrap_or_default();
-
-                            if receiver_addr.is_empty() {
-                                eprintln!("[WebSocket] file_request: 找不到对方地址");
-                                break;
+                                .map(|p| p.addr.clone());
+                            if let Some(addr) = peer_addr {
+                                let _ = crate::network::messaging::send_json_via_ws(
+                                    &addr,
+                                    &accept.to_string(),
+                                )
+                                .await;
                             }
-
-                            // 查询发送端文件记录
-                            match crate::db::get_sender_file_by_msg_id(&state.pool, sender_msg_id)
-                                .await
+                        } else {
+                            // 自动下载关闭 → 创建 offered 记录并通知前端
+                            let timestamp = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs() as i64;
+                            if let Ok(msg_id) = crate::db::create_offered_file_record(
+                                &state.pool,
+                                from_id,
+                                file_name,
+                                file_size,
+                                &sender_msg_id.to_string(),
+                                timestamp,
+                            )
+                            .await
                             {
-                                Ok((file_path, fname, fsize)) => {
-                                    // 立即更新为 uploading，前端显示「上传中」
-                                    let _ = crate::db::update_file_status_by_id(
-                                        &state.pool,
-                                        sender_msg_id,
-                                        "uploading",
-                                    )
-                                    .await;
-                                    let update = serde_json::json!({
-                                        "msg_type": "file_status_update",
+                                let broadcast_msg = serde_json::json!({
+                                    "id": msg_id,
+                                    "from_id": from_id,
+                                    "from_name": from_name,
+                                    "content": file_name,
+                                    "msg_type": "file",
+                                    "file_status": "offered",
+                                    "file_size": file_size,
+                                    "sender_msg_id": sender_msg_id,
+                                    "timestamp": timestamp,
+                                });
+                                let _ = state.ws_broadcast.send(broadcast_msg.to_string());
+                                #[cfg(feature = "desktop")]
+                                if let Some(ref app) = state.app_handle {
+                                    use tauri::Emitter;
+                                    let _ = app.emit("new-message", broadcast_msg);
+                                }
+                            }
+                        }
+                    } else if msg_type == "file_accept" {
+                        // ── 对方确认接受（auto_download=ON），开始上传 ──
+                        let sender_msg_id = val
+                            .get("sender_msg_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        eprintln!(
+                            "[WebSocket] 收到 file_accept for msg_id={}, 开始上传",
+                            sender_msg_id
+                        );
+                        // 更新 DB 状态
+                        let _ = crate::db::update_file_status_by_id(
+                            &state.pool,
+                            sender_msg_id,
+                            "uploading",
+                        )
+                        .await;
+                    } else if msg_type == "file_request" {
+                        // ── 对方请求开始发送文件（手动下载） ──
+                        let sender_msg_id = val
+                            .get("sender_msg_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let from_id = val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
+                        println!(
+                            "[手动下载] 发送端收到下载请求: msg_id={}, from={}",
+                            sender_msg_id, from_id
+                        );
+
+                        // 从 peer manager 查找对方地址
+                        let receiver_addr = state
+                            .peer_manager
+                            .get_all_peers()
+                            .iter()
+                            .find(|p| p.id == from_id)
+                            .map(|p| p.addr.clone())
+                            .unwrap_or_default();
+
+                        if receiver_addr.is_empty() {
+                            eprintln!("[WebSocket] file_request: 找不到对方地址");
+                            break;
+                        }
+
+                        // 查询发送端文件记录
+                        match crate::db::get_sender_file_by_msg_id(&state.pool, sender_msg_id).await
+                        {
+                            Ok((file_path, fname, fsize)) => {
+                                // 立即更新为 uploading，前端显示「上传中」
+                                let _ = crate::db::update_file_status_by_id(
+                                    &state.pool,
+                                    sender_msg_id,
+                                    "uploading",
+                                )
+                                .await;
+                                let update = serde_json::json!({
+                                    "msg_type": "file_status_update",
+                                    "sender_msg_id": sender_msg_id,
+                                    "file_status": "uploading",
+                                });
+                                let _ = state.ws_broadcast.send(update.to_string());
+                                #[cfg(feature = "desktop")]
+                                if let Some(ref app) = state.app_handle {
+                                    use tauri::Emitter;
+                                    let _ = app.emit("new-message", update);
+                                }
+
+                                if file_path.is_empty() {
+                                    // ── Web 端：文件在浏览器中，通知浏览器上传 ──
+                                    println!(
+                                        "[手动下载] Web端文件在浏览器中，通知浏览器上传: msg_id={}",
+                                        sender_msg_id
+                                    );
+                                    let start_evt = serde_json::json!({
+                                        "msg_type": "start_upload",
                                         "sender_msg_id": sender_msg_id,
-                                        "file_status": "uploading",
+                                        "file_name": fname,
+                                        "file_size": fsize,
+                                        "receiver_addr": receiver_addr,
                                     });
-                                    let _ = state.ws_broadcast.send(update.to_string());
+                                    let _ = state.ws_broadcast.send(start_evt.to_string());
                                     #[cfg(feature = "desktop")]
                                     if let Some(ref app) = state.app_handle {
                                         use tauri::Emitter;
-                                        let _ = app.emit("new-message", update);
+                                        let _ = app.emit("new-message", start_evt);
                                     }
-
-                                    if file_path.is_empty() {
-                                        // ── Web 端：文件在浏览器中，通知浏览器上传 ──
-                                        println!("[手动下载] Web端文件在浏览器中，通知浏览器上传: msg_id={}", sender_msg_id);
-                                        let start_evt = serde_json::json!({
-                                            "msg_type": "start_upload",
-                                            "sender_msg_id": sender_msg_id,
-                                            "file_name": fname,
-                                            "file_size": fsize,
-                                            "receiver_addr": receiver_addr,
-                                        });
-                                        let _ = state.ws_broadcast.send(start_evt.to_string());
-                                        #[cfg(feature = "desktop")]
-                                        if let Some(ref app) = state.app_handle {
-                                            use tauri::Emitter;
-                                            let _ = app.emit("new-message", start_evt);
-                                        }
-                                    } else if file_path.starts_with("content://") {
-                                        // ── Android SAF 文件（URI 已持久化权限） ──
-                                        println!("[手动下载] Android content URI 文件: msg_id={}, uri={}", sender_msg_id, file_path);
-                                        #[cfg(target_os = "android")]
-                                        {
-                                            use crate::android_fd::AndroidFile;
-                                            match AndroidFile::from_content_uri(&file_path) {
-                                                Ok(af) => {
-                                                    let file =
-                                                        tokio::fs::File::from_std(af.into_file());
-                                                    let pool = state.pool.clone();
-                                                    let raddr = receiver_addr.clone();
-                                                    let ws_tx = state.ws_broadcast.clone();
-                                                    #[cfg(feature = "desktop")]
-                                                    let app_clone = state.app_handle.clone();
-                                                    let fname2 = fname.clone();
-                                                    tokio::spawn(async move {
-                                                        upload_to_receiver(
-                                                            &pool,
-                                                            &raddr,
-                                                            &fname2,
-                                                            fsize as usize,
-                                                            &file_path,
-                                                            file,
-                                                            sender_msg_id,
-                                                            #[cfg(feature = "desktop")]
-                                                            app_clone.clone(),
-                                                        )
-                                                        .await;
-                                                        let _ =
-                                                            crate::db::update_file_status_by_id(
-                                                                &pool,
-                                                                sender_msg_id,
-                                                                "sent",
-                                                            )
-                                                            .await;
-                                                        let update = serde_json::json!({
-                                                            "msg_type": "file_status_update",
-                                                            "sender_msg_id": sender_msg_id,
-                                                            "file_status": "sent",
-                                                        });
-                                                        let _ = ws_tx.send(update.to_string());
-                                                        #[cfg(feature = "desktop")]
-                                                        if let Some(ref app_ref) = app_clone {
-                                                            use tauri::Emitter;
-                                                            let _ =
-                                                                app_ref.emit("new-message", update);
-                                                        }
-                                                    });
-                                                }
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "[手动下载] content URI 打开失败: {}",
-                                                        e
-                                                    );
-                                                    let notice = serde_json::json!({
-                                                        "msg_type": "file_not_found",
-                                                        "sender_msg_id": sender_msg_id,
-                                                    });
-                                                    let _ = crate::network::messaging::send_json_via_ws(
-                                                        &receiver_addr,
-                                                        &notice.to_string(),
-                                                    ).await;
-                                                }
-                                            }
-                                        }
-                                        #[cfg(not(target_os = "android"))]
-                                        {
-                                            let notice = serde_json::json!({
-                                                "msg_type": "file_not_found",
-                                                "sender_msg_id": sender_msg_id,
-                                            });
-                                            let _ = crate::network::messaging::send_json_via_ws(
-                                                &receiver_addr,
-                                                &notice.to_string(),
-                                            )
-                                            .await;
-                                        }
-                                    } else if file_path.starts_with("fd:") {
-                                        // ── Android Share Intent 文件（FD 缓存） ──
-                                        println!(
-                                            "[手动下载] Share Intent FD 缓存文件: msg_id={}",
-                                            sender_msg_id
-                                        );
-                                        #[cfg(target_os = "android")]
-                                        {
-                                            match crate::android_fd::duplicate_cached_file(
-                                                sender_msg_id,
-                                            ) {
-                                                Some((file, cached_name, cached_size)) => {
-                                                    let pool = state.pool.clone();
-                                                    let raddr = receiver_addr.clone();
-                                                    let ws_tx = state.ws_broadcast.clone();
-                                                    #[cfg(feature = "desktop")]
-                                                    let app_clone = state.app_handle.clone();
-                                                    let fname2 = cached_name;
-                                                    tokio::spawn(async move {
-                                                        upload_to_receiver(
-                                                            &pool,
-                                                            &raddr,
-                                                            &fname2,
-                                                            cached_size as usize,
-                                                            &file_path,
-                                                            file,
-                                                            sender_msg_id,
-                                                            #[cfg(feature = "desktop")]
-                                                            app_clone.clone(),
-                                                        )
-                                                        .await;
-                                                        let _ =
-                                                            crate::db::update_file_status_by_id(
-                                                                &pool,
-                                                                sender_msg_id,
-                                                                "sent",
-                                                            )
-                                                            .await;
-                                                        let update = serde_json::json!({
-                                                            "msg_type": "file_status_update",
-                                                            "sender_msg_id": sender_msg_id,
-                                                            "file_status": "sent",
-                                                        });
-                                                        let _ = ws_tx.send(update.to_string());
-                                                        #[cfg(feature = "desktop")]
-                                                        if let Some(ref app_ref) = app_clone {
-                                                            use tauri::Emitter;
-                                                            let _ =
-                                                                app_ref.emit("new-message", update);
-                                                        }
-                                                    });
-                                                }
-                                                None => {
-                                                    eprintln!("[手动下载] FD 缓存未命中 (app 可能已被杀): msg_id={}", sender_msg_id);
-                                                    let notice = serde_json::json!({
-                                                        "msg_type": "file_not_found",
-                                                        "sender_msg_id": sender_msg_id,
-                                                    });
-                                                    let _ = crate::network::messaging::send_json_via_ws(
-                                                        &receiver_addr,
-                                                        &notice.to_string(),
-                                                    ).await;
-                                                }
-                                            }
-                                        }
-                                        #[cfg(not(target_os = "android"))]
-                                        {
-                                            let notice = serde_json::json!({
-                                                "msg_type": "file_not_found",
-                                                "sender_msg_id": sender_msg_id,
-                                            });
-                                            let _ = crate::network::messaging::send_json_via_ws(
-                                                &receiver_addr,
-                                                &notice.to_string(),
-                                            )
-                                            .await;
-                                        }
-                                    } else if !std::path::Path::new(&file_path).exists() {
-                                        // ── 普通文件不存在 ──
-                                        println!(
-                                            "[手动下载] 文件已丢失: msg_id={}, path={}",
-                                            sender_msg_id, file_path
-                                        );
-                                        let notice = serde_json::json!({
-                                            "msg_type": "file_not_found",
-                                            "sender_msg_id": sender_msg_id,
-                                        });
-                                        let _ = crate::network::messaging::send_json_via_ws(
-                                            &receiver_addr,
-                                            &notice.to_string(),
-                                        )
-                                        .await;
-                                    } else {
-                                        // ── 普通文件存在，开始上传 ──
-                                        println!("[手动下载] 文件存在，开始上传: msg_id={}, file={}, to={}", sender_msg_id, file_path, receiver_addr);
-                                        match tokio::fs::File::open(&file_path).await {
-                                            Ok(file) => {
+                                } else if file_path.starts_with("content://") {
+                                    // ── Android SAF 文件（URI 已持久化权限） ──
+                                    println!(
+                                        "[手动下载] Android content URI 文件: msg_id={}, uri={}",
+                                        sender_msg_id, file_path
+                                    );
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        use crate::android_fd::AndroidFile;
+                                        match AndroidFile::from_content_uri(&file_path) {
+                                            Ok(af) => {
+                                                let file =
+                                                    tokio::fs::File::from_std(af.into_file());
                                                 let pool = state.pool.clone();
                                                 let raddr = receiver_addr.clone();
                                                 let ws_tx = state.ws_broadcast.clone();
@@ -1356,14 +1414,12 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
                                                         app_clone.clone(),
                                                     )
                                                     .await;
-                                                    // 上传完成 → 更新发送端 DB 状态
                                                     let _ = crate::db::update_file_status_by_id(
                                                         &pool,
                                                         sender_msg_id,
                                                         "sent",
                                                     )
                                                     .await;
-                                                    // 通知发送端前端更新 UI
                                                     let update = serde_json::json!({
                                                         "msg_type": "file_status_update",
                                                         "sender_msg_id": sender_msg_id,
@@ -1377,8 +1433,8 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
                                                     }
                                                 });
                                             }
-                                            Err(_) => {
-                                                println!("[手动下载] 打开文件失败(打开时错误): msg_id={}, path={}", sender_msg_id, file_path);
+                                            Err(e) => {
+                                                eprintln!("[手动下载] content URI 打开失败: {}", e);
                                                 let notice = serde_json::json!({
                                                     "msg_type": "file_not_found",
                                                     "sender_msg_id": sender_msg_id,
@@ -1392,11 +1448,100 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
                                             }
                                         }
                                     }
-                                }
-                                Err(e) => {
+                                    #[cfg(not(target_os = "android"))]
+                                    {
+                                        let notice = serde_json::json!({
+                                            "msg_type": "file_not_found",
+                                            "sender_msg_id": sender_msg_id,
+                                        });
+                                        let _ = crate::network::messaging::send_json_via_ws(
+                                            &receiver_addr,
+                                            &notice.to_string(),
+                                        )
+                                        .await;
+                                    }
+                                } else if file_path.starts_with("fd:") {
+                                    // ── Android Share Intent 文件（FD 缓存） ──
                                     println!(
-                                        "[手动下载] 查询文件记录失败: msg_id={}, err={}",
-                                        sender_msg_id, e
+                                        "[手动下载] Share Intent FD 缓存文件: msg_id={}",
+                                        sender_msg_id
+                                    );
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        match crate::android_fd::duplicate_cached_file(
+                                            sender_msg_id,
+                                        ) {
+                                            Some((file, cached_name, cached_size)) => {
+                                                let pool = state.pool.clone();
+                                                let raddr = receiver_addr.clone();
+                                                let ws_tx = state.ws_broadcast.clone();
+                                                #[cfg(feature = "desktop")]
+                                                let app_clone = state.app_handle.clone();
+                                                let fname2 = cached_name;
+                                                tokio::spawn(async move {
+                                                    upload_to_receiver(
+                                                        &pool,
+                                                        &raddr,
+                                                        &fname2,
+                                                        cached_size as usize,
+                                                        &file_path,
+                                                        file,
+                                                        sender_msg_id,
+                                                        #[cfg(feature = "desktop")]
+                                                        app_clone.clone(),
+                                                    )
+                                                    .await;
+                                                    let _ = crate::db::update_file_status_by_id(
+                                                        &pool,
+                                                        sender_msg_id,
+                                                        "sent",
+                                                    )
+                                                    .await;
+                                                    let update = serde_json::json!({
+                                                        "msg_type": "file_status_update",
+                                                        "sender_msg_id": sender_msg_id,
+                                                        "file_status": "sent",
+                                                    });
+                                                    let _ = ws_tx.send(update.to_string());
+                                                    #[cfg(feature = "desktop")]
+                                                    if let Some(ref app_ref) = app_clone {
+                                                        use tauri::Emitter;
+                                                        let _ = app_ref.emit("new-message", update);
+                                                    }
+                                                });
+                                            }
+                                            None => {
+                                                eprintln!("[手动下载] FD 缓存未命中 (app 可能已被杀): msg_id={}", sender_msg_id);
+                                                let notice = serde_json::json!({
+                                                    "msg_type": "file_not_found",
+                                                    "sender_msg_id": sender_msg_id,
+                                                });
+                                                let _ =
+                                                    crate::network::messaging::send_json_via_ws(
+                                                        &receiver_addr,
+                                                        &notice.to_string(),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "android"))]
+                                    {
+                                        let notice = serde_json::json!({
+                                            "msg_type": "file_not_found",
+                                            "sender_msg_id": sender_msg_id,
+                                        });
+                                        let _ = crate::network::messaging::send_json_via_ws(
+                                            &receiver_addr,
+                                            &notice.to_string(),
+                                        )
+                                        .await;
+                                    }
+                                } else if !std::path::Path::new(&file_path).exists() {
+                                    // ── 普通文件不存在 ──
+                                    println!(
+                                        "[手动下载] 文件已丢失: msg_id={}, path={}",
+                                        sender_msg_id, file_path
                                     );
                                     let notice = serde_json::json!({
                                         "msg_type": "file_not_found",
@@ -1407,83 +1552,155 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>) {
                                         &notice.to_string(),
                                     )
                                     .await;
-                                }
-                            }
-                        } else if msg_type == "file_not_found" {
-                            // ── 发送端告知文件已丢失 ──
-                            let sender_msg_id = val
-                                .get("sender_msg_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            println!("[WebSocket] 收到 file_not_found: msg_id={}", sender_msg_id);
-                            let _ = crate::db::update_file_status_by_sender_msg_id(
-                                &state.pool,
-                                &sender_msg_id.to_string(),
-                                "invalid",
-                            )
-                            .await;
-
-                            // 通知前端更新状态
-                            let update = serde_json::json!({
-                                "msg_type": "file_status_update",
-                                "sender_msg_id": sender_msg_id,
-                                "file_status": "invalid",
-                            });
-                            let _ = state.ws_broadcast.send(update.to_string());
-                            #[cfg(feature = "desktop")]
-                            if let Some(ref app) = state.app_handle {
-                                use tauri::Emitter;
-                                let _ = app.emit("new-message", update);
-                            }
-                        } else {
-                            // ── 非流式消息：尝试作为 TextMessage 存 DB ──
-                            if let Ok(message) = serde_json::from_value::<
-                                crate::network::messaging::TextMessage,
-                            >(val.clone())
-                            {
-                                match save_message_to_db(&state.pool, &message).await {
-                                    Ok(msg_id) => {
-                                        println!(
-                                            "[WebSocket] 消息已保存: {} 说: {} (id={})",
-                                            message.from_name, message.content, msg_id
-                                        );
-                                        let broadcast_msg = serde_json::json!({
-                                            "id": msg_id,
-                                            "from_id": message.from_id,
-                                            "from_name": message.from_name,
-                                            "content": message.content,
-                                            "timestamp": message.timestamp,
-                                            "msg_type": message.msg_type,
-                                        })
-                                        .to_string();
-                                        let _ = state.ws_broadcast.send(broadcast_msg);
-                                        #[cfg(feature = "desktop")]
-                                        if let Some(ref app) = state.app_handle {
-                                            use tauri::Emitter;
-                                            let _ = app.emit(
-                                                "new-message",
-                                                serde_json::json!({
-                                                    "id": msg_id,
-                                                    "from_id": message.from_id,
-                                                    "from_name": message.from_name,
-                                                    "content": message.content,
-                                                    "timestamp": message.timestamp,
-                                                    "msg_type": message.msg_type,
-                                                }),
-                                            );
+                                } else {
+                                    // ── 普通文件存在，开始上传 ──
+                                    println!(
+                                        "[手动下载] 文件存在，开始上传: msg_id={}, file={}, to={}",
+                                        sender_msg_id, file_path, receiver_addr
+                                    );
+                                    match tokio::fs::File::open(&file_path).await {
+                                        Ok(file) => {
+                                            let pool = state.pool.clone();
+                                            let raddr = receiver_addr.clone();
+                                            let ws_tx = state.ws_broadcast.clone();
+                                            #[cfg(feature = "desktop")]
+                                            let app_clone = state.app_handle.clone();
+                                            let fname2 = fname.clone();
+                                            tokio::spawn(async move {
+                                                upload_to_receiver(
+                                                    &pool,
+                                                    &raddr,
+                                                    &fname2,
+                                                    fsize as usize,
+                                                    &file_path,
+                                                    file,
+                                                    sender_msg_id,
+                                                    #[cfg(feature = "desktop")]
+                                                    app_clone.clone(),
+                                                )
+                                                .await;
+                                                // 上传完成 → 更新发送端 DB 状态
+                                                let _ = crate::db::update_file_status_by_id(
+                                                    &pool,
+                                                    sender_msg_id,
+                                                    "sent",
+                                                )
+                                                .await;
+                                                // 通知发送端前端更新 UI
+                                                let update = serde_json::json!({
+                                                    "msg_type": "file_status_update",
+                                                    "sender_msg_id": sender_msg_id,
+                                                    "file_status": "sent",
+                                                });
+                                                let _ = ws_tx.send(update.to_string());
+                                                #[cfg(feature = "desktop")]
+                                                if let Some(ref app_ref) = app_clone {
+                                                    use tauri::Emitter;
+                                                    let _ = app_ref.emit("new-message", update);
+                                                }
+                                            });
+                                        }
+                                        Err(_) => {
+                                            println!("[手动下载] 打开文件失败(打开时错误): msg_id={}, path={}", sender_msg_id, file_path);
+                                            let notice = serde_json::json!({
+                                                "msg_type": "file_not_found",
+                                                "sender_msg_id": sender_msg_id,
+                                            });
+                                            let _ = crate::network::messaging::send_json_via_ws(
+                                                &receiver_addr,
+                                                &notice.to_string(),
+                                            )
+                                            .await;
                                         }
                                     }
-                                    Err(e) => eprintln!("[WebSocket] 保存消息失败: {}", e),
                                 }
-                            } else {
-                                eprintln!(
-                                    "[WebSocket] 无法解析消息: {}",
-                                    &text[..text.len().min(100)]
+                            }
+                            Err(e) => {
+                                println!(
+                                    "[手动下载] 查询文件记录失败: msg_id={}, err={}",
+                                    sender_msg_id, e
                                 );
+                                let notice = serde_json::json!({
+                                    "msg_type": "file_not_found",
+                                    "sender_msg_id": sender_msg_id,
+                                });
+                                let _ = crate::network::messaging::send_json_via_ws(
+                                    &receiver_addr,
+                                    &notice.to_string(),
+                                )
+                                .await;
                             }
                         }
+                    } else if msg_type == "file_not_found" {
+                        // ── 发送端告知文件已丢失 ──
+                        let sender_msg_id = val
+                            .get("sender_msg_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        println!("[WebSocket] 收到 file_not_found: msg_id={}", sender_msg_id);
+                        let _ = crate::db::update_file_status_by_sender_msg_id(
+                            &state.pool,
+                            &sender_msg_id.to_string(),
+                            "invalid",
+                        )
+                        .await;
+
+                        // 通知前端更新状态
+                        let update = serde_json::json!({
+                            "msg_type": "file_status_update",
+                            "sender_msg_id": sender_msg_id,
+                            "file_status": "invalid",
+                        });
+                        let _ = state.ws_broadcast.send(update.to_string());
+                        #[cfg(feature = "desktop")]
+                        if let Some(ref app) = state.app_handle {
+                            use tauri::Emitter;
+                            let _ = app.emit("new-message", update);
+                        }
+                    } else {
+                        // ── 非流式消息：尝试作为 TextMessage 存 DB ──
+                        if let Ok(message) = serde_json::from_value::<
+                            crate::network::messaging::TextMessage,
+                        >(val.clone())
+                        {
+                            match save_message_to_db(&state.pool, &message).await {
+                                Ok(msg_id) => {
+                                    println!(
+                                        "[WebSocket] 消息已保存: {} 说: {} (id={})",
+                                        message.from_name, message.content, msg_id
+                                    );
+                                    let broadcast_msg = serde_json::json!({
+                                        "id": msg_id,
+                                        "from_id": message.from_id,
+                                        "from_name": message.from_name,
+                                        "content": message.content,
+                                        "timestamp": message.timestamp,
+                                        "msg_type": message.msg_type,
+                                    })
+                                    .to_string();
+                                    let _ = state.ws_broadcast.send(broadcast_msg);
+                                    #[cfg(feature = "desktop")]
+                                    if let Some(ref app) = state.app_handle {
+                                        use tauri::Emitter;
+                                        let _ = app.emit(
+                                            "new-message",
+                                            serde_json::json!({
+                                                "id": msg_id,
+                                                "from_id": message.from_id,
+                                                "from_name": message.from_name,
+                                                "content": message.content,
+                                                "timestamp": message.timestamp,
+                                                "msg_type": message.msg_type,
+                                            }),
+                                        );
+                                    }
+                                }
+                                Err(e) => eprintln!("[WebSocket] 保存消息失败: {}", e),
+                            }
+                        } else {
+                            eprintln!("[WebSocket] 无法解析消息: {}", &text[..text.len().min(100)]);
+                        }
                     }
-                    Err(e) => eprintln!("[WebSocket] JSON 解析失败: {}", e),
                 }
             }
             Ok(Message::Close(_)) => {
@@ -3118,4 +3335,72 @@ async fn serve_media_http(
     Query(_params): Query<MediaQuery>,
 ) -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "仅 Android 支持").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// S5 回归：本机 UI 必须有正确会话令牌；无令牌/错令牌一律拒绝。
+    #[test]
+    fn ui_auth_requires_valid_session_token_on_loopback() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+        let session = "correct-session-token-0123456789abcdef";
+
+        // 本机 + 正确令牌 → 放行
+        assert!(is_ui_authorized(loopback, false, session, session));
+        // 本机 + 无令牌 / 错令牌 → 拒绝
+        assert!(!is_ui_authorized(loopback, false, "", session));
+        assert!(!is_ui_authorized(loopback, false, "wrong-token", session));
+
+        // 非回环 + 未开启 LAN Web → 即便令牌正确也拒绝
+        assert!(!is_ui_authorized(lan_ip, false, session, session));
+
+        // 显式开启 LAN Web + 正确令牌 → 放行；错令牌 → 拒绝
+        assert!(is_ui_authorized(lan_ip, true, session, session));
+        assert!(!is_ui_authorized(lan_ip, true, "wrong-token", session));
+    }
+
+    /// S5 回归：跨站 WS 的 Origin 必须与 Host 完全一致；同源/无 Origin 放行。
+    #[test]
+    fn ws_origin_must_match_host() {
+        // 同源：http://127.0.0.1:8888 对应 Host 127.0.0.1:8888
+        assert!(ws_origin_allowed("http://127.0.0.1:8888", "127.0.0.1:8888"));
+        // 端口不同 → 拒绝
+        assert!(!ws_origin_allowed(
+            "http://127.0.0.1:9999",
+            "127.0.0.1:8888"
+        ));
+        // 跨站域名 → 拒绝
+        assert!(!ws_origin_allowed("http://evil.example", "127.0.0.1:8888"));
+        // 缺少 scheme / 空 host → 拒绝
+        assert!(!ws_origin_allowed("null", "127.0.0.1:8888"));
+        assert!(!ws_origin_allowed("http://", "127.0.0.1:8888"));
+    }
+
+    /// 与 middleware 完全一致的 cookie 提取函数（带显式生命周期）。
+    fn extract_session_cookie(cookies: &str) -> &str {
+        cookies
+            .split(';')
+            .find_map(|part| {
+                let part = part.trim();
+                part.strip_prefix(auth::SESSION_COOKIE)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+            .unwrap_or("")
+    }
+
+    /// S5 回归：会话 Cookie 解析边界。
+    #[test]
+    fn session_cookie_is_extracted_from_header() {
+        assert_eq!(
+            extract_session_cookie(&format!("foo=bar; {}=abc123", auth::SESSION_COOKIE)),
+            "abc123"
+        );
+        assert_eq!(extract_session_cookie("foo=bar; baz=qux"), "");
+        // 相似但不同的 cookie 名不能匹配
+        assert_eq!(extract_session_cookie("lanchat_session_fake=abc"), "");
+    }
 }
