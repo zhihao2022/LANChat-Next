@@ -15,25 +15,147 @@
 //!    否则两台机器会互相应答到天荒地老（对答风暴）。
 
 use socket2::{Domain, Protocol, Socket, Type};
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::UdpSocket;
 
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter};
 
 use crate::heartbeat::{self, AddressPolicy, ReplayCache, VerifiedHeartbeat};
 use crate::identity;
-use crate::peers::PeerManager;
+use crate::peers::{PeerManager, HEARTBEAT_OFFLINE_TIMEOUT, HEARTBEAT_PERIOD};
 use rand::RngCore;
 
 const MULTICAST_IP: &str = "224.0.0.167";
+/// 管理范围组播（239.255.0.0/16），家用路由器转发更可靠。
+const ADMIN_MULTICAST_IP: &str = "239.255.0.1";
+/// 心跳发送周期，与 `peers::HEARTBEAT_PERIOD` 保持一致。
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
+/// 单个目标最多发送次数：首次立即，随后指数退避。
+const MAX_SEND_ATTEMPTS: u32 = 3;
+const BACKOFF_BASE_MS: u64 = 250;
+const BACKOFF_CAP_MS: u64 = 2_000;
+const MAX_BACKOFF_SHIFT: u32 = 8;
+
+/// 计算第 `attempt` 次发送的等待时长：0 表示首次立即发送（不等待），
+/// 1 起为第一次失败后的重发等待，指数增长并封顶。
+/// 纯函数，便于单测覆盖退避曲线。
+fn broadcast_backoff(attempt: u32) -> Duration {
+    if attempt == 0 {
+        return Duration::ZERO;
+    }
+    let shift = (attempt - 1).min(MAX_BACKOFF_SHIFT);
+    let factor = 1u64 << shift;
+    Duration::from_millis(BACKOFF_BASE_MS.saturating_mul(factor).min(BACKOFF_CAP_MS))
+}
+
+/// 发送抖动：把 2s 周期随机提前 0–199ms，避免多机同步广播碰撞。
+/// 只提前不延后，保证 3 次丢失仍落在 6s 判定阈值内。
+fn announce_delay(jitter_byte: u8) -> Duration {
+    let jitter = Duration::from_millis(u64::from(jitter_byte) % 200);
+    ANNOUNCE_INTERVAL.saturating_sub(jitter)
+}
+
+/// 仅接受常见 LAN 网段；公网/环回/组播地址不参与子网广播推导。
+fn is_lan_ip(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 169 && o[1] == 254)
+}
+
+fn lan_v4(addr: IpAddr) -> Option<Ipv4Addr> {
+    match addr {
+        IpAddr::V4(v4) if is_lan_ip(v4) => Some(v4),
+        _ => None,
+    }
+}
+
+/// 由网卡 IPv4 推导 /24 子网定向广播地址；非 LAN 地址返回 None。
+fn subnet_broadcast(ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    if !is_lan_ip(ip) {
+        return None;
+    }
+    let o = ip.octets();
+    Some(Ipv4Addr::new(o[0], o[1], o[2], 255))
+}
+
+/// 尽力发现本机各网卡的 LAN IPv4。
+/// 优先解析机器名（Windows COMPUTERNAME / Linux HOSTNAME 通常返回全部网卡地址），
+/// 再用 UDP connect 探测常见网关段补齐；connect 不发包，只让内核选路。
+fn local_subnet_ips() -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_string());
+    if let Ok(addrs) = (hostname.as_str(), 0).to_socket_addrs() {
+        ips.extend(addrs.filter_map(|addr| lan_v4(addr.ip())));
+    }
+
+    const PROBES: [&str; 5] = [
+        "192.168.0.1",
+        "192.168.1.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "169.254.1.1",
+    ];
+    for probe in PROBES {
+        let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect((probe, 9)).is_err() {
+            continue;
+        }
+        let Ok(local) = sock.local_addr() else {
+            continue;
+        };
+        if let Some(v4) = lan_v4(local.ip()) {
+            ips.push(v4);
+        }
+    }
+
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+/// 按各网卡子网生成定向广播地址 + 全局受限广播 + 组播。
+/// 端口沿用既有约定：UI 端口 + 1。
+fn get_smart_broadcast_addresses(port: u16) -> Vec<String> {
+    let mut addrs = Vec::with_capacity(32);
+    addrs.push(format!("255.255.255.255:{}", port));
+    addrs.push(format!("{}:{}", MULTICAST_IP, port));
+    addrs.push(format!("{}:{}", ADMIN_MULTICAST_IP, port));
+    // iOS 个人热点固定网段（无法从本机网卡推导）
+    addrs.push(format!("172.20.10.15:{}", port));
+    addrs.push(format!("10.0.0.255:{}", port));
+
+    let local_ips = local_subnet_ips();
+    for ip in &local_ips {
+        if let Some(bcast) = subnet_broadcast(*ip) {
+            addrs.push(format!("{}:{}", bcast, port));
+        }
+    }
+    // 网卡枚举失败时的兜底：保留旧版常见热点网段扫描
+    if local_ips.is_empty() {
+        for i in 0..=255u8 {
+            addrs.push(format!("192.168.{}.255:{}", i, port));
+        }
+    }
+
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
 
 // 创建支持广播和组播的 UDP socket
 fn create_discovery_socket(
     bind_addr: &str,
     is_listener: bool,
-) -> Result<UdpSocket, std::io::Error> {
+) -> Result<StdUdpSocket, std::io::Error> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
 
     #[cfg(target_os = "windows")]
@@ -50,12 +172,15 @@ fn create_discovery_socket(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     socket.bind(&addr.into())?;
 
-    let std_socket: UdpSocket = socket.into();
+    let std_socket: StdUdpSocket = socket.into();
 
     if is_listener {
-        let multi_addr: Ipv4Addr = MULTICAST_IP.parse().unwrap();
-        let interface: Ipv4Addr = "0.0.0.0".parse().unwrap();
-        let _ = std_socket.join_multicast_v4(&multi_addr, &interface);
+        let interface = Ipv4Addr::UNSPECIFIED;
+        for group in [MULTICAST_IP, ADMIN_MULTICAST_IP] {
+            if let Ok(multi_addr) = group.parse::<Ipv4Addr>() {
+                let _ = std_socket.join_multicast_v4(&multi_addr, &interface);
+            }
+        }
     } else {
         std_socket.set_broadcast(true)?;
         let _ = std_socket.set_multicast_ttl_v4(1);
@@ -64,26 +189,35 @@ fn create_discovery_socket(
     Ok(std_socket)
 }
 
-// 核心黑科技：生成全网段广播地址（绕过 Android 网卡读取限制）
-fn get_smart_broadcast_addresses(port: u16) -> Vec<String> {
-    let mut addrs = Vec::with_capacity(260);
+/// 监听 socket 用 tokio 版本：`recv_from` 不阻塞 runtime，
+/// 才能与 2s 巡检定时器在同一个 `select!` 里并行。
+fn create_tokio_discovery_socket(bind_addr: &str) -> Result<UdpSocket, std::io::Error> {
+    let std_socket = create_discovery_socket(bind_addr, true)?;
+    std_socket.set_nonblocking(true)?;
+    UdpSocket::from_std(std_socket)
+}
 
-    // 1. 全局受限广播 (应对普通路由器)
-    addrs.push(format!("255.255.255.255:{}", port));
-    // 2. 组播 (PC端互联完美生效)
-    addrs.push(format!("{}:{}", MULTICAST_IP, port));
-    // 3. 苹果 iOS 热点固定广播地址
-    addrs.push(format!("172.20.10.15:{}", port));
-    // 4. 常见企业路由器网段
-    addrs.push(format!("10.0.0.255:{}", port));
-
-    // 5. Android 随机热点网段 "暴力"覆盖 (192.168.0.255 ~ 192.168.255.255)
-    // 那些没有对应网卡的地址会在微秒级被内核路由表直接丢弃，不会产生网络风暴
-    for i in 0..=255 {
-        addrs.push(format!("192.168.{}.255:{}", i, port));
+/// 单目标发送：首次立即，失败后按 `broadcast_backoff` 指数退避重试。
+async fn send_with_backoff(socket: &StdUdpSocket, msg: &[u8], target: &str) {
+    let mut attempt = 0u32;
+    loop {
+        match socket.send_to(msg, target) {
+            Ok(_) => return,
+            Err(e) => {
+                attempt += 1;
+                if attempt >= MAX_SEND_ATTEMPTS {
+                    eprintln!(
+                        "[discovery] 心跳发送失败（已重试 {} 次）: {} - {}",
+                        attempt - 1,
+                        target,
+                        e
+                    );
+                    return;
+                }
+                tokio::time::sleep(broadcast_backoff(attempt)).await;
+            }
+        }
     }
-
-    addrs
 }
 
 /// 每轮心跳的 nonce。OsRng 直接来自操作系统，不经过用户态 PRNG。
@@ -104,12 +238,12 @@ pub async fn start_announcing(
     let socket = match create_discovery_socket("0.0.0.0:0", false) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[UDP] 创建发送 socket 失败: {}", e);
+            eprintln!("[discovery] 创建发送 socket 失败: {}", e);
             return;
         }
     };
 
-    println!("[UDP] 开始通过智能路由遍历发送心跳（v2 签名）...");
+    println!("[discovery] 开始按网卡子网定向广播 + 组播发送心跳（v2 签名）...");
 
     use std::collections::HashMap;
     use std::time::Instant;
@@ -131,26 +265,27 @@ pub async fn start_announcing(
         let available_memory_mb = sys.available_memory() / (1024 * 1024);
 
         // 明文部分只剩名字，其余字段全部由签名覆盖
+        let nonce = random_nonce();
         let msg = match heartbeat::build(
             &identity,
             &username,
             port,
             available_memory_mb,
-            random_nonce(),
+            nonce,
             false,
         ) {
             Ok(m) => m,
             Err(e) => {
                 // 名字非法只可能是本地用户名被改坏了，重试下一轮
-                eprintln!("[UDP] 构造心跳失败: {}", e);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                eprintln!("[discovery] 构造心跳失败: {}", e);
+                tokio::time::sleep(ANNOUNCE_INTERVAL).await;
                 continue;
             }
         };
 
-        // 核心：遍历所有可能地址，仅路由存在的网卡能发送成功
+        // 按各网卡子网定向广播 + 受限广播 + 双组播；失败按退避重试。
         for addr in &target_addrs {
-            let _ = socket.send_to(msg.as_bytes(), addr);
+            send_with_backoff(&socket, msg.as_bytes(), addr).await;
         }
 
         // 发送单播到自定义设备（支持 IP 和 域名/主机名）
@@ -159,14 +294,10 @@ pub async fn start_announcing(
         for peer in &custom_peers {
             if peer.contains(':') {
                 // IP 路径：直接发送
-                let _ = socket.send_to(msg.as_bytes(), peer);
+                send_with_backoff(&socket, msg.as_bytes(), peer).await;
             } else {
                 // DNS 路径：域名/主机名
-                let with_port = if peer.contains(':') {
-                    peer.clone()
-                } else {
-                    format!("{}:{}", peer, port)
-                };
+                let with_port = format!("{}:{}", peer, port);
 
                 // 查缓存
                 let addrs = if let Some((cached, expiry)) = dns_cache.get(&with_port) {
@@ -193,7 +324,7 @@ pub async fn start_announcing(
                                 list
                             }
                             Err(e) => {
-                                eprintln!("[UDP] DNS 解析失败 ({}): {}", peer, e);
+                                eprintln!("[discovery] DNS 解析失败 ({}): {}", peer, e);
                                 Vec::new()
                             }
                         }
@@ -201,12 +332,14 @@ pub async fn start_announcing(
                 };
 
                 for addr in &addrs {
-                    let _ = socket.send_to(msg.as_bytes(), addr);
+                    let target = addr.to_string();
+                    send_with_backoff(&socket, msg.as_bytes(), &target).await;
                 }
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // 只提前不延后的抖动，维持 2s 心跳节奏且不撑破 6s 离线阈值。
+        tokio::time::sleep(announce_delay(nonce[0])).await;
     }
 }
 
@@ -231,7 +364,7 @@ async fn handle_heartbeat(
     let spki_sha = match identity::spki_sha256_of_public_key(&hb.public_key) {
         Some(s) => s,
         None => {
-            eprintln!("[UDP][WARN] 公钥无法解析: {}", hb.device_id);
+            eprintln!("[discovery][WARN] 公钥无法解析: {}", hb.device_id);
             return;
         }
     };
@@ -248,7 +381,7 @@ async fn handle_heartbeat(
     // 换钥或已撤销的设备：心跳可以收下（便于用户看到告警），但不采纳任何状态。
     if !outcome.allows_connection() {
         eprintln!(
-            "[UDP][WARN] 对端 {} 已被撤销（{}），忽略其心跳",
+            "[discovery][WARN] 对端 {} 已被撤销（{}），忽略其心跳",
             hb.device_id,
             match &outcome {
                 crate::trust::ObserveOutcome::KeyChanged { previous } => {
@@ -293,6 +426,9 @@ async fn handle_heartbeat(
         peer_addr.clone(),
         hb.available_memory_mb,
     );
+    // S8：一条有效心跳就清零连续丢失计数（并刷新 last_seen）。
+    // 单包迟到/抖动不会让对端被误判离线。
+    peer_manager.mark_heartbeat(&hb.device_id);
 
     // 保存或更新用户到数据库
     let _ = crate::db::save_or_update_user(
@@ -308,7 +444,7 @@ async fn handle_heartbeat(
     // 只在新用户或重新上线时打印日志并触发补发
     if is_new_or_reconnected {
         println!(
-            "[UDP] 发现用户: {} ({}) at {} (可用内存: {} MB)，准备检查补发队列...",
+            "[discovery] 发现用户: {} ({}) at {} (可用内存: {} MB)，准备检查补发队列...",
             hb.name, hb.device_id, peer_addr, hb.available_memory_mb
         );
 
@@ -330,7 +466,7 @@ async fn handle_heartbeat(
             )
             .await
             {
-                eprintln!("[UDP] 补发消息严重失败: {}", e);
+                eprintln!("[discovery] 补发消息严重失败: {}", e);
             }
         });
     }
@@ -364,12 +500,15 @@ async fn handle_heartbeat(
             true,
         ) {
             let target = format!("{}:{}", from_ip, hb.port);
-            let _ = socket.send_to(reply.as_bytes(), &target);
+            let _ = socket.send_to(reply.as_bytes(), &target).await;
         }
     }
 }
 
 /// 监听邻居的 v2 签名心跳（桌面版与 Web 版共用，差异仅在 `app`）。
+///
+/// 收到有效心跳交给 `handle_heartbeat`；同时每 2s 跑一次 `tick_heartbeats`，
+/// 连续 3 个周期（≈6s）没心跳的 peer 才从内存移除并写回 DB `is_offline`。
 pub async fn start_listening(
     identity: Arc<identity::Identity>,
     my_name: String,
@@ -379,10 +518,10 @@ pub async fn start_listening(
     #[cfg(feature = "desktop")] app: Option<AppHandle>,
 ) {
     let bind_addr = format!("0.0.0.0:{}", port);
-    let socket = match create_discovery_socket(&bind_addr, true) {
+    let socket = match create_tokio_discovery_socket(&bind_addr) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[UDP] 创建监听 socket 失败: {}", e);
+            eprintln!("[discovery] 创建监听 socket 失败: {}", e);
             return;
         }
     };
@@ -391,42 +530,72 @@ pub async fn start_listening(
     // 重放缓存按进程共享：同一台机器只有一个监听循环，但缓存与校验逻辑
     // 放在一起便于将来多端口监听时复用。
     let nonces = Arc::new(ReplayCache::new());
-    println!("[UDP] 正在端口 {} 监听邻居（v2 签名心跳）...", port);
+    let mut ticker = tokio::time::interval(HEARTBEAT_PERIOD);
+    ticker.tick().await; // 消费 interval 的第一次立即触发
+    println!("[discovery] 正在端口 {} 监听邻居（v2 签名心跳）...", port);
 
     loop {
-        if let Ok((size, addr)) = socket.recv_from(&mut buf) {
-            let msg = String::from_utf8_lossy(&buf[..size]);
-            let hb = match heartbeat::parse_and_verify(&msg, &nonces) {
-                Ok(h) => h,
-                Err(e) => {
-                    // 可疑报文（错配/坏签名/重放）单独告警，其余只记丢弃原因。
-                    if e.is_suspicious() {
-                        eprintln!("[UDP][WARN] 丢弃可疑心跳: {} (来自 {})", e, addr);
-                    } else {
-                        eprintln!("[UDP] 丢弃无效报文: {} (来自 {})", e, addr);
+        tokio::select! {
+            recv = socket.recv_from(&mut buf) => {
+                let (size, addr) = match recv {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[discovery] 接收心跳失败: {}", e);
+                        continue;
                     }
+                };
+                let msg = String::from_utf8_lossy(&buf[..size]);
+                let hb = match heartbeat::parse_and_verify(&msg, &nonces) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        // 可疑报文（错配/坏签名/重放）单独告警，其余只记丢弃原因。
+                        if e.is_suspicious() {
+                            eprintln!("[discovery][WARN] 丢弃可疑心跳: {} (来自 {})", e, addr);
+                        } else {
+                            eprintln!("[discovery] 丢弃无效报文: {} (来自 {})", e, addr);
+                        }
+                        continue;
+                    }
+                };
+
+                // 自己发出的心跳（多网卡时会收到自己的回包）
+                if hb.device_id == identity.device_id() {
                     continue;
                 }
-            };
 
-            // 自己发出的心跳（多网卡时会收到自己的回包）
-            if hb.device_id == identity.device_id() {
-                continue;
+                handle_heartbeat(
+                    &hb,
+                    addr.ip(),
+                    &socket,
+                    &identity,
+                    &my_name,
+                    port,
+                    &peer_manager,
+                    &pool,
+                    #[cfg(feature = "desktop")]
+                    app.as_ref(),
+                )
+                .await;
             }
-
-            handle_heartbeat(
-                &hb,
-                addr.ip(),
-                &socket,
-                &identity,
-                &my_name,
-                port,
-                &peer_manager,
-                &pool,
-                #[cfg(feature = "desktop")]
-                app.as_ref(),
-            )
-            .await;
+            _ = ticker.tick() => {
+                let offline_ids = peer_manager.tick_heartbeats(HEARTBEAT_OFFLINE_TIMEOUT);
+                for id in offline_ids {
+                    // 先取快照写 DB，再从内存彻底移除：历史记录仍可见 is_offline。
+                    if let Some(peer) = peer_manager.get_peer(&id) {
+                        let _ = crate::db::save_or_update_user(
+                            &pool,
+                            id.clone(),
+                            peer.name.clone(),
+                            peer.addr.clone(),
+                            true,
+                            peer.available_memory_mb,
+                        )
+                        .await;
+                    }
+                    peer_manager.remove_peer(&id);
+                    println!("[discovery] peer 超时离线并从内存移除: {}", id);
+                }
+            }
         }
     }
 }
@@ -447,7 +616,48 @@ pub async fn send_single_broadcast(
         .map_err(|e| format!("构造心跳失败: {}", e))?;
 
     for addr in get_smart_broadcast_addresses(port) {
-        let _ = socket.send_to(msg.as_bytes(), &addr);
+        send_with_backoff(&socket, msg.as_bytes(), &addr).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_first_send_is_immediate() {
+        assert_eq!(broadcast_backoff(0), Duration::ZERO);
+    }
+
+    #[test]
+    fn backoff_grows_exponentially_and_is_capped() {
+        assert_eq!(broadcast_backoff(1), Duration::from_millis(250));
+        assert_eq!(broadcast_backoff(2), Duration::from_millis(500));
+        assert_eq!(broadcast_backoff(3), Duration::from_millis(1000));
+        assert_eq!(broadcast_backoff(4), Duration::from_millis(2000));
+        assert_eq!(broadcast_backoff(5), Duration::from_millis(2000));
+        assert_eq!(broadcast_backoff(u32::MAX), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn jitter_only_shortens_the_interval() {
+        assert_eq!(announce_delay(0), ANNOUNCE_INTERVAL);
+        assert!(announce_delay(255) <= ANNOUNCE_INTERVAL);
+        assert!(announce_delay(255) >= ANNOUNCE_INTERVAL - Duration::from_millis(199));
+    }
+
+    #[test]
+    fn subnet_broadcast_only_for_lan() {
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(192, 168, 1, 50)),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(10, 0, 3, 7)),
+            Some(Ipv4Addr::new(10, 0, 3, 255))
+        );
+        assert_eq!(subnet_broadcast(Ipv4Addr::LOCALHOST), None);
+        assert_eq!(subnet_broadcast(Ipv4Addr::new(8, 8, 8, 8)), None);
+    }
 }

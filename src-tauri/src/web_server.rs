@@ -109,6 +109,15 @@ pub async fn start_server(
         );
     }
 
+    // S8：启动清理上次异常退出遗留的 *.downloading 半成品。
+    // 桌面端与 Web 端都经过 start_server，因此这里一处即可覆盖两个入口，
+    // 无需改动 lib.rs / main.rs / server_main.rs。
+    let startup_dir = get_download_dir(&pool).await;
+    let stale = crate::file_integrity::cleanup_downloading_files(&startup_dir).await;
+    if stale > 0 {
+        println!("[S8] 启动清理完成：删除 {} 个 *.downloading 残留", stale);
+    }
+
     let state = Arc::new(AppState {
         pool,
         peer_manager,
@@ -815,7 +824,6 @@ async fn upload_to_receiver(
     let total_chunks = file_size.div_ceil(chunk_size);
 
     let mut reader = tokio::io::BufReader::new(file);
-    let mut chunk_index = 0usize;
     let mut offset: usize = 0;
     let start_time = std::time::Instant::now();
     // S6：mTLS HTTPS（不再明文 HTTP）
@@ -828,7 +836,56 @@ async fn upload_to_receiver(
     };
     let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
 
-    loop {
+    // S8：先流式算出整个文件的 SHA-256（64 KiB 缓冲，RSS 有界），供接收端
+    // 在最后一块做完整性校验；随后 seek 回开头开始上传。
+    let sha256_hex = {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            hasher.update(&buf[..n]);
+        }
+        let _ = tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(0)).await;
+        data_encoding::HEXLOWER.encode(&hasher.finalize())
+    };
+
+    // S8：resume 探测。服务端若已有 `.downloading` 残留会回报 received，
+    // 客户端 seek 到该偏移重发，避免从头重传。探测失败按 0 处理（全新上传）。
+    let probe_form = reqwest::multipart::Form::new()
+        .text("peer_id", my_id.clone())
+        .text("file_name", file_name.clone())
+        .text("file_size", file_size.to_string())
+        .text("chunk_index", "0")
+        .text("chunk_total", total_chunks.to_string())
+        .text("sender_msg_id", _sender_msg_id.to_string())
+        .text("resume", "true");
+    if let Ok(resp) = client.post(&upload_url).multipart(probe_form).send().await {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            let received = body.get("received").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if received > 0 && received < file_size {
+                offset = received;
+                let _ = tokio::io::AsyncSeekExt::seek(
+                    &mut reader,
+                    std::io::SeekFrom::Start(received as u64),
+                )
+                .await;
+                println!("[S8] 断点续传: 从 {} 字节处继续", received);
+            }
+        }
+    }
+
+    let mut retries = 0usize;
+    'upload: loop {
+        if offset >= file_size {
+            break;
+        }
+        let chunk_start = offset;
+        let chunk_index = chunk_start / chunk_size;
         let mut buf = vec![0u8; chunk_size];
         let mut bytes_read = 0usize;
         while bytes_read < chunk_size {
@@ -837,17 +894,17 @@ async fn upload_to_receiver(
                 Ok(n) => n,
                 Err(_) => break,
             };
-            bytes_read += n;
             if n == 0 {
                 break;
             }
+            bytes_read += n;
         }
         if bytes_read == 0 {
             break;
         }
         buf.truncate(bytes_read);
 
-        let speed_mb_s = if chunk_index > 0 {
+        let speed_mb_s = if chunk_start > 0 {
             let elapsed = start_time.elapsed().as_secs_f64();
             if elapsed > 0.0 {
                 (offset as f64 / (1024.0 * 1024.0)) / elapsed
@@ -866,20 +923,103 @@ async fn upload_to_receiver(
             .text("chunk_total", total_chunks.to_string())
             .text("sender_msg_id", _sender_msg_id.to_string())
             .text("speed_mb_s", format!("{:.1}", speed_mb_s))
+            .text("sha256", sha256_hex.clone())
+            .text("resume", "true")
+            .text("offset", chunk_start.to_string())
             .part(
                 "chunk",
-                reqwest::multipart::Part::bytes(buf)
+                reqwest::multipart::Part::bytes(buf.clone())
                     .mime_str("application/octet-stream")
                     .unwrap(),
             );
 
-        if let Ok(resp) = client.post(&upload_url).multipart(form).send().await {
-            if resp.status().is_success() {
+        let sent = match client.post(&upload_url).multipart(form).send().await {
+            Ok(resp) if resp.status().is_success() => {
                 println!("[WebServer] ✓ 分块 {}/{}", chunk_index + 1, total_chunks);
+                // 用服务端回报的 received 为准，兼容重试与偏移修正。
+                match resp.json::<serde_json::Value>().await {
+                    Ok(body) => {
+                        let confirmed = body
+                            .get("received")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or((chunk_start + bytes_read) as u64)
+                            as usize;
+                        if confirmed >= file_size {
+                            offset = file_size;
+                        } else if confirmed > chunk_start {
+                            offset = confirmed;
+                        } else {
+                            offset = chunk_start + bytes_read;
+                        }
+                    }
+                    Err(_) => offset = chunk_start + bytes_read,
+                }
+                let _ = tokio::io::AsyncSeekExt::seek(
+                    &mut reader,
+                    std::io::SeekFrom::Start(offset as u64),
+                )
+                .await;
+                true
             }
+            Ok(resp) => {
+                eprintln!("[S8] 分块 {} 被拒: HTTP {}", chunk_index + 1, resp.status());
+                // 409 时读取服务端正确偏移；其他错误直接重试。
+                if resp.status() == reqwest::StatusCode::CONFLICT {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        if let Some(received) = body.get("received").and_then(|v| v.as_u64()) {
+                            let received = received as usize;
+                            if received >= file_size {
+                                offset = file_size;
+                                retries = usize::MAX; // 服务端已确认完整，下一轮直接退出
+                            } else if received > chunk_start {
+                                offset = received;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            Err(e) => {
+                eprintln!("[S8] 分块 {} 发送失败: {}", chunk_index + 1, e);
+                false
+            }
+        };
+
+        if sent {
+            retries = 0;
+        } else {
+            retries += 1;
+            if retries > 5 {
+                eprintln!("[S8] 上传重试次数耗尽，放弃: {}", file_name);
+                break 'upload;
+            }
+            // 重新探测服务端已有字节数，seek 后从该偏移重发。
+            let probe = reqwest::multipart::Form::new()
+                .text("peer_id", my_id.clone())
+                .text("file_name", file_name.clone())
+                .text("file_size", file_size.to_string())
+                .text("chunk_index", "0")
+                .text("chunk_total", total_chunks.to_string())
+                .text("sender_msg_id", _sender_msg_id.to_string())
+                .text("resume", "true");
+            if let Ok(resp) = client.post(&upload_url).multipart(probe).send().await {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    if let Some(received) = body.get("received").and_then(|v| v.as_u64()) {
+                        let received = received as usize;
+                        if received >= file_size {
+                            break 'upload;
+                        }
+                        if received > offset {
+                            offset = received;
+                        }
+                    }
+                }
+            }
+            let _ =
+                tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(offset as u64))
+                    .await;
+            continue 'upload;
         }
-        offset += bytes_read;
-        chunk_index += 1;
 
         // 发送进度到发送端前端
         let elapsed = start_time.elapsed().as_secs_f64();
@@ -1869,6 +2009,56 @@ async fn save_message_to_db(
     .await
 }
 
+/// S8：定位一次上传对应的 `.downloading` 临时文件。
+///
+/// 优先用 sender_msg_id 从 DB 找到服务端解析后的最终文件名（可能因重名冲突
+/// 被改为 `foo(1)`），再回退到客户端声明的文件名。所有路径都来自已净化的
+/// 文件名与已 canonicalize 的下载目录，避免路径穿越。
+async fn existing_downloading_path(
+    pool: &Pool<Sqlite>,
+    download_dir: &std::path::Path,
+    sender_msg_id: &str,
+    sender_id: &str,
+    file_name: &str,
+) -> Option<std::path::PathBuf> {
+    let mut name = String::new();
+    if !sender_msg_id.is_empty() {
+        if let Ok(Some(n)) =
+            crate::db::get_downloading_file_by_sender_msg_id(pool, sender_msg_id).await
+        {
+            name = n;
+        }
+    }
+    if name.is_empty() && !sender_id.is_empty() {
+        if let Ok(Some(n)) = crate::db::get_downloading_file(pool, sender_id).await {
+            name = n;
+        }
+    }
+    if name.is_empty() {
+        name = file_name.to_string();
+    }
+    if name.is_empty() {
+        return None;
+    }
+    // 只接受单层文件名，防止 DB/网络输入把路径带出来。
+    let clean = crate::pathsafe::sanitize_filename(&name).ok()?;
+    let candidate = download_dir.join(format!("{}.downloading", clean));
+    match tokio::fs::metadata(&candidate).await {
+        Ok(m) if m.is_file() => Some(candidate),
+        _ => None,
+    }
+}
+
+/// 从 `<name>.downloading` 路径还原最终文件名。
+fn name_from_downloading(path: &std::path::Path) -> Option<String> {
+    let file_name = path.file_name()?.to_str()?;
+    path_extension_strip(file_name).map(|s| s.to_string())
+}
+
+fn path_extension_strip(name: &str) -> Option<&str> {
+    name.strip_suffix(".downloading")
+}
+
 async fn upload_file_http(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1915,6 +2105,10 @@ async fn upload_file_http(
     let mut chunk_data: Option<Vec<u8>> = None;
     let mut sender_msg_id = String::new();
     let mut speed_mb_s: f64 = 0.0;
+    // S8：完整性校验与断点续传字段（均为可选，缺失时走兼容/宽松路径）。
+    let mut declared_sha256: Option<String> = None;
+    let mut resume = false;
+    let mut offset: u64 = 0;
 
     // 获取下载目录
     let download_dir = get_download_dir(&state.pool).await;
@@ -1967,6 +2161,21 @@ async fn upload_file_http(
                     speed_mb_s = text.parse().unwrap_or(0.0);
                 }
             }
+            "sha256" => {
+                if let Ok(text) = field.text().await {
+                    declared_sha256 = Some(text.trim().to_string());
+                }
+            }
+            "resume" => {
+                if let Ok(text) = field.text().await {
+                    resume = text.eq_ignore_ascii_case("true") || text.trim() == "1";
+                }
+            }
+            "offset" => {
+                if let Ok(text) = field.text().await {
+                    offset = text.trim().parse().unwrap_or(0);
+                }
+            }
             "chunk" => {
                 // 读取分块数据
                 let mut data = Vec::new();
@@ -1995,7 +2204,8 @@ async fn upload_file_http(
         chunk_data.is_some()
     );
 
-    if chunk_data.is_none() {
+    // S8：resume 探测请求刻意不带 chunk，单独走断点续传分支（见下）。
+    if chunk_data.is_none() && !resume {
         eprintln!("[Web Server] ✗ 缺少 chunk 数据");
         return (
             StatusCode::BAD_REQUEST,
@@ -2040,8 +2250,6 @@ async fn upload_file_http(
         }
     }
 
-    let chunk_data = chunk_data.unwrap();
-
     // S7：发送者 DID 以可信头为准；multipart 里的 peer_id 仅供参考日志，
     // 绝不参与身份判定。
     if !sender_id.is_empty() && sender_id != trusted_did {
@@ -2052,11 +2260,80 @@ async fn upload_file_http(
     }
     sender_id = trusted_did.clone();
 
+    // ── S8：断点续传探测 ──────────────────────────────────────────────────
+    // 重连后的客户端先发一个「不带 chunk 的 resume 探测请求」，服务端返回
+    // 已有临时文件的字节数；客户端据此 seek 到正确偏移重发后续分块。
+    // 探测不写盘、不改名、不触碰 DB。
+    let existing_temp = if resume {
+        existing_downloading_path(
+            &state.pool,
+            &download_dir,
+            &sender_msg_id,
+            &sender_id,
+            &file_name,
+        )
+        .await
+    } else {
+        None
+    };
+    if resume && chunk_data.is_none() {
+        let received = match &existing_temp {
+            Some(p) => tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0),
+            None => 0,
+        };
+        let resolved_name = existing_temp
+            .as_deref()
+            .and_then(name_from_downloading)
+            .unwrap_or_else(|| file_name.clone());
+        println!(
+            "[S8] resume 探测: sender_msg_id={}, received={} 字节",
+            sender_msg_id, received
+        );
+        return Json(serde_json::json!({
+            "status": "resume",
+            "received": received,
+            "file_name": resolved_name,
+        }))
+        .into_response();
+    }
+
+    let chunk_data = chunk_data.unwrap_or_default();
+    let resuming = existing_temp.is_some();
+    if let Some(ref temp) = existing_temp {
+        let have = tokio::fs::metadata(temp)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if offset != have {
+            eprintln!(
+                "[S8] 续传偏移不匹配: 客户端 offset={}, 服务端已有={} 字节",
+                offset, have
+            );
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "status": "resume",
+                    "error": "续传偏移不匹配，请从 received 处重发",
+                    "received": have,
+                })),
+            )
+                .into_response();
+        }
+    }
+
     // ── 第一块：智能命名协商 ──────────────────────────────────────────────
     // 最终写入的文件名（可能因重命名而与 file_name 不同）
     let final_file_name: String;
 
-    if chunk_index == 0 {
+    if resuming {
+        // S8：续传必须复用已有临时文件对应的最终名，否则会因冲突重命名
+        // 写到新文件，导致先前已收的字节全部作废。
+        final_file_name = existing_temp
+            .as_deref()
+            .and_then(name_from_downloading)
+            .unwrap_or_else(|| file_name.clone());
+        println!("[S8] 续传复用文件名: {}", final_file_name);
+    } else if chunk_index == 0 {
         // 拆分主文件名和扩展名
         let (stem, ext) = {
             let p = std::path::Path::new(&file_name);
@@ -2368,9 +2645,9 @@ async fn upload_file_http(
     };
 
     // 第一块：创建/截断临时文件（不触碰已有的完整文件）
-    if chunk_index == 0 {
+    // S8：resume 续传时绝不能截断，否则先前接收的字节全部丢失。
+    if chunk_index == 0 && !resuming {
         println!("[Web Server] 创建临时文件: {:?}", temp_path);
-        // 清理可能残留的旧临时文件
         let _ = tokio::fs::remove_file(&temp_path).await;
     }
 
@@ -2410,6 +2687,8 @@ async fn upload_file_http(
     if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut writer).await {
         eprintln!("[Web Server] ✗ 刷新缓冲区失败: {}", e);
     }
+    // S8：Windows 上持有打开文件句柄会阻止 rename，先释放再校验/改名。
+    drop(writer);
 
     println!(
         "[Web Server] ✓ 分块 {}/{} 已写入临时文件，大小: {} 字节",
@@ -2523,7 +2802,56 @@ async fn upload_file_http(
         .unwrap_or(0);
 
     if temp_size >= file_size && file_size > 0 {
-        // 最后一块写完：将临时文件重命名为最终文件（原子操作，绕过 Android 覆盖限制）
+        // S8：SHA-256 校验。客户端声明了 hex 才严格比对，不符则拒绝并删除
+        // 临时文件；未声明时走宽松模式，仅记日志（兼容旧客户端）。
+        match declared_sha256.as_deref() {
+            Some(expected) => {
+                match crate::file_integrity::verify_sha256_file(&temp_path, expected).await {
+                    Ok(true) => println!("[S8] ✓ SHA-256 校验通过"),
+                    Ok(false) => {
+                        eprintln!("[S8] ✗ SHA-256 校验失败，删除临时文件并拒绝");
+                        let _ = tokio::fs::remove_file(&temp_path).await;
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "status": "sha256_mismatch",
+                                "error": "SHA-256 校验失败",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Err(e) => {
+                        eprintln!("[S8] ✗ 无法读取临时文件完成校验: {}", e);
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ErrorResponse {
+                                error: format!("SHA-256 校验失败: {}", e),
+                            }),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            None => eprintln!(
+                "[S8] 客户端未声明 sha256，跳过校验（宽松模式），file={}",
+                final_file_name
+            ),
+        }
+
+        // 最后一块写完：将临时文件重命名为最终文件（原子操作）。
+        // Windows 上 rename 无法覆盖已存在文件，先移除目标再改名。
+        if final_path.exists() {
+            if let Err(e) = tokio::fs::remove_file(&final_path).await {
+                eprintln!("[Web Server] ✗ 移除同名旧文件失败: {}", e);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "无法覆盖同名文件".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        }
         match tokio::fs::rename(&temp_path, &final_path).await {
             Ok(_) => {
                 println!(
@@ -2622,12 +2950,18 @@ async fn upload_file_http(
     }
 
     println!("[Web Server] ========== 文件上传处理完成 ==========");
+    // S8：始终回报服务端已接收字节数，供客户端在失败后据此 seek 续传。
+    let received_now = tokio::fs::metadata(&temp_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(temp_size);
     Json(serde_json::json!({
         "status": "success",
         "file_name": final_file_name,
         "file_size": file_size,
         "chunk_index": chunk_index,
         "chunk_total": chunk_total,
+        "received": received_now,
     }))
     .into_response()
 }

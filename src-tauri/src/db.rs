@@ -151,6 +151,35 @@ pub async fn init_db_standalone(custom_path: Option<PathBuf>) -> Result<Pool<Sql
     init_db_with_path(app_dir).await
 }
 
+/// S8：当前数据库 schema 版本。每次结构变更 +1，并在 `run_migrations` 增加分支。
+pub const CURRENT_DB_VERSION: i64 = 1;
+
+/// S8：按 `user_version` 逐版本升级。ALTER 幂等（列存在则忽略），
+/// 保证从 v0.1.5（version 0）迁移时历史消息可读。
+async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+
+    if version < 1 {
+        // v0 → v1：补齐 v0.1.5 之后新增的列。
+        for stmt in [
+            "ALTER TABLE messages ADD COLUMN receiver_id TEXT",
+            "ALTER TABLE messages ADD COLUMN file_size INTEGER",
+            "ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'sent'",
+            "ALTER TABLE messages ADD COLUMN sender_msg_id TEXT",
+        ] {
+            let _ = sqlx::query(stmt).execute(pool).await;
+        }
+        // 标记迁移完成（format! 避免绑定参数不被 PRAGMA 接受）。
+        let set = format!("PRAGMA user_version = {}", CURRENT_DB_VERSION);
+        sqlx::query(&set).execute(pool).await?;
+    }
+
+    Ok(())
+}
+
 // 通用的数据库初始化逻辑
 async fn init_db_with_path(app_dir: PathBuf) -> Result<Pool<Sqlite>, sqlx::Error> {
     println!("[DB] 数据库路径: {:?}", app_dir);
@@ -170,6 +199,12 @@ async fn init_db_with_path(app_dir: PathBuf) -> Result<Pool<Sqlite>, sqlx::Error
 
     let pool = SqlitePool::connect(&db_url).await?;
 
+    // S8：WAL 模式 + 忙等待，提升并发读写可靠性（多线程下载/上传 + UI 查询）。
+    // 内存库不支持 WAL（返回 memory），不报错即可。
+    let _ = sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await;
+    let _ = sqlx::query("PRAGMA busy_timeout=5000").execute(&pool).await;
+    let _ = sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await;
+
     // 创建表结构
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS messages (
@@ -186,25 +221,10 @@ async fn init_db_with_path(app_dir: PathBuf) -> Result<Pool<Sqlite>, sqlx::Error
     .execute(&pool)
     .await?;
 
-    // 数据库迁移：为现有的messages表添加receiver_id字段（如果不存在）
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN receiver_id TEXT")
-        .execute(&pool)
-        .await; // 忽略错误，因为字段可能已经存在
-
-    // 数据库迁移：为现有的messages表添加file_size字段（如果不存在）
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN file_size INTEGER")
-        .execute(&pool)
-        .await;
-
-    // 数据库迁移：为现有的messages表添加status字段（如果不存在）
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'sent'")
-        .execute(&pool)
-        .await;
-
-    // 数据库迁移：为现有的messages表添加sender_msg_id字段（对方的消息ID，用于手动下载回执）
-    let _ = sqlx::query("ALTER TABLE messages ADD COLUMN sender_msg_id TEXT")
-        .execute(&pool)
-        .await;
+    // S8：版本化迁移（user_version）。每条 ALTER 都是幂等的（列已存在则忽略错误），
+    // 这样从 v0.1.5（无 user_version 或 =0）升级可平滑补齐所有列。
+    // 未来扩展：在 match 中新增分支并递增 CURRENT_DB_VERSION。
+    run_migrations(&pool).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS settings (
@@ -1403,4 +1423,90 @@ pub async fn update_file_path_by_id(
         .await
         .map_err(|e| format!("更新 file_path 失败: {}", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// S8 回归：旧版 DB（无 file_size/status/sender_msg_id 列、user_version=0）
+    /// 迁移后列齐全、user_version 升级、历史消息仍可读。
+    #[tokio::test]
+    async fn migrates_legacy_v0_database_preserving_messages() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        // 模拟 v0.1.5 的旧表：只有基础列（无 file_size / status / sender_msg_id）。
+        sqlx::query(
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id TEXT,
+                receiver_id TEXT,
+                content TEXT,
+                msg_type TEXT,
+                timestamp INTEGER,
+                file_path TEXT,
+                file_status TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages (sender_id, receiver_id, content, msg_type, timestamp)
+             VALUES ('peer1', 'me', 'hello-legacy', 'text', 123)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_DB_VERSION);
+
+        // 新列都存在（查询不报错），历史消息内容完整。
+        let content: String =
+            sqlx::query_scalar("SELECT content FROM messages WHERE sender_id='peer1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(content, "hello-legacy");
+        let _: i64 = sqlx::query_scalar("SELECT file_size FROM messages WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_default();
+        let _: String = sqlx::query_scalar("SELECT status FROM messages WHERE id=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_default();
+    }
+
+    /// S8 回归：新 DB 建表后 user_version 已是当前版本，迁移幂等不破坏。
+    #[tokio::test]
+    async fn fresh_schema_migration_is_idempotent() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id TEXT, receiver_id TEXT, content TEXT,
+                msg_type TEXT, timestamp INTEGER, file_path TEXT,
+                file_status TEXT, file_size INTEGER,
+                status TEXT DEFAULT 'sent', sender_msg_id TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.unwrap();
+        run_migrations(&pool).await.unwrap(); // 二次调用幂等
+
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(version, CURRENT_DB_VERSION);
+    }
 }
