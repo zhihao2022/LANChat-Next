@@ -2,7 +2,7 @@
 
 本文档说明如何从源码构建 LANChat 的三种形态，以及哪些结论来自本机实测、哪些仍需 CI 验证。
 
-> ⚠️ **构建产物当前不具备生产可用性。** 项目正在安全加固（P0-1 ~ P0-7 未全部修复），产物只应用于隔离环境的构建验证，不要对外分发或在真实网络运行。见 [PROGRESS.md](PROGRESS.md)、[P0_REVIEW.md](P0_REVIEW.md)。
+> ⚠️ **构建产物暂不建议日常使用。** P0-1 ~ P0-7 与 S0~S7 安全加固已完成（96 项测试通过），但 S8 可靠性改造与 S9 发布验证仍在进行，正式发布前还须确认 LICENSE 版权人。产物请仅在隔离网络做功能验证，不要对外分发。见 [PROGRESS.md](PROGRESS.md)、[P0_REVIEW.md](P0_REVIEW.md)。
 
 ## 1. 构建目标
 
@@ -59,7 +59,7 @@ sudo apt-get install -y --no-install-recommends \
 - **Android SDK** + **NDK**（NDK 版本需与 `ndk-context` / `jni` 依赖匹配）
 - **JDK 17+**
 - Rust 目标：`rustup target add aarch64-linux-android`（及 `armv7-linux-androideabi` / `x86_64-linux-android` 按需）
-- 签名用 keystore：仓库内 `sign-apk.sh` 从本地文件读取密钥，**密钥不得入库**，发布时须走 CI secret。
+- 签名用 keystore：仓库内 `sign-apk.sh` 从本地文件读取密钥，**密钥不得入库**，签名口令只从环境变量 `LANCHAT_STOREPASS` / `LANCHAT_KEYPASS` 读取（CI 走 secret），已无硬编码口令。
 
 ## 3. 构建命令
 

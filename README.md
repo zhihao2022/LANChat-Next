@@ -1,8 +1,8 @@
 # LANChat
 
-> ⚠️ **安全状态：正在安全加固中，尚不可用于日常使用。**
-> 当前版本存在多个已记录的严重安全缺陷（P0-1 ~ P0-7），包括接口无认证、路径穿越、文件传输明文、存储型 XSS 等。
-> **请勿在真实局域网中运行，也不要对外分发。** 修复进度见 [docs/PROGRESS.md](docs/PROGRESS.md)，完整评审见 [docs/P0_REVIEW.md](docs/P0_REVIEW.md)。
+> ⚠️ **安全状态：加固基本完成，仍待最终验证，暂不建议日常使用。**
+> P0-1 ~ P0-7 已修复（路径净化 / 无认证接口 / 存储型 XSS / 明文回退等），并新增 Ed25519 设备身份、TOFU 信任、mTLS + SPKI 指纹 pinning、WS 签名认证与文件传输授权绑定（S0~S7 完成，96 项测试通过）。
+> **剩余工作**：S8 可靠性（心跳/广播/大文件/DB 迁移）、S9 发布准备，以及正式发布前的 LICENSE 版权人确认。请在隔离网络完成验证后再考虑日常使用；详见 [docs/PROGRESS.md](docs/PROGRESS.md) 与 [docs/P0_REVIEW.md](docs/P0_REVIEW.md)。
 
 局域网内的即时通信与文件传输工具。**无注册、无中心服务器**：同一网段的设备通过 UDP 广播自动发现彼此，直连收发消息与文件，数据只在设备之间流动。
 
@@ -21,7 +21,7 @@
 | Windows x64 | 桌面应用 + NSIS/MSI 安装包 | 构建脚本已就绪，**未验证** |
 | Windows ARM64 | 桌面应用 + NSIS/MSI 安装包 | **本机实测通过**（NSIS + MSI） |
 | Android | Tauri v2 移动端 | 构建流程未验证，暂不支持发布 |
-| 服务器 | 独立 Web 服务端（`lanchat-web`，Axum） | 可构建，接口尚未加固 |
+| 服务器 | 独立 Web 服务端（`lanchat-web`，Axum） | 已加固（mTLS / 认证），浏览器直连对等口受限（见 PROGRESS.md） |
 
 ## 从源码构建
 
