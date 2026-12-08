@@ -4,35 +4,45 @@
 #
 # APK 签名脚本
 
-KEYSTORE="lanchat-release.keystore"
-KEYSTORE_ALIAS="lanchat"
+KEYSTORE="${LANCHAT_KEYSTORE:-lanchat-release.keystore}"
+KEYSTORE_ALIAS="${LANCHAT_KEYSTORE_ALIAS:-lanchat}"
 APK_UNSIGNED="src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk"
 APK_SIGNED="lanchat-aarch64.apk"
+
+# S9：签名口令只从环境变量读取（CI 走 secret），禁止硬编码。
+# 本地开发可用 `export LANCHAT_STOREPASS=... LANCHAT_KEYPASS=...` 后运行。
+STOREPASS="${LANCHAT_STOREPASS:-}"
+KEYPASS="${LANCHAT_KEYPASS:-}"
 
 echo "=== LANChat APK 签名工具 ==="
 echo ""
 
+if [ -z "$STOREPASS" ] || [ -z "$KEYPASS" ]; then
+    echo "❌ 缺少签名口令环境变量 LANCHAT_STOREPASS / LANCHAT_KEYPASS"
+    echo "   本地: export LANCHAT_STOREPASS=... LANCHAT_KEYPASS=..."
+    echo "   CI:   通过 GitHub secret 注入（如 ANDROID_STOREPASS / ANDROID_KEYPASS）"
+    exit 1
+fi
+
 # 检查是否存在密钥库
 if [ ! -f "$KEYSTORE" ]; then
     echo "密钥库不存在，正在创建..."
-    echo "请按提示输入信息（密码建议记住，后续签名需要用到）"
     echo ""
-    
     keytool -genkey -v \
         -keystore "$KEYSTORE" \
         -alias "$KEYSTORE_ALIAS" \
         -keyalg RSA \
         -keysize 2048 \
         -validity 10000 \
-        -storepass android \
-        -keypass android \
+        -storepass "$STOREPASS" \
+        -keypass "$KEYPASS" \
         -dname "CN=LANChat, OU=Dev, O=LANChat, L=City, S=State, C=CN"
-    
+
     if [ $? -ne 0 ]; then
         echo "❌ 密钥库创建失败"
         exit 1
     fi
-    
+
     echo "✓ 密钥库创建成功: $KEYSTORE"
     echo ""
 fi
@@ -62,8 +72,8 @@ fi
 $APKSIGNER sign \
     --ks "$KEYSTORE" \
     --ks-key-alias "$KEYSTORE_ALIAS" \
-    --ks-pass pass:android \
-    --key-pass pass:android \
+    --ks-pass "pass:$STOREPASS" \
+    --key-pass "pass:$KEYPASS" \
     --out "$APK_SIGNED" \
     "$APK_UNSIGNED"
 
