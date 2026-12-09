@@ -1,6 +1,9 @@
-# ⚠️ ONE-OFF —— 只运行一次。生成并写入仓库 Secrets 后请立刻删除本工作流文件，
-#    避免再次触发导致签名密钥被覆盖、已发布 APK 的升级链断裂。
-#    签名密钥只存在于 GitHub Secrets 中，不入库、不进日志、不进 artifact。
+# ONE-OFF: generate signing material, download artifact, set secrets locally, then delete this workflow.
+# Run exactly once via workflow_dispatch. GITHUB_TOKEN cannot write repository secrets, so this
+# workflow does NOT call `gh secret set`; it only emits the raw values into a short-lived Actions
+# artifact (retention 1 day). Download that artifact locally, set the four repo secrets with a PAT
+# via `gh secret set`, verify with `gh secret list`, then DELETE this workflow file. Do not re-run:
+# regenerating the key would break the upgrade chain of already-published APKs.
 
 name: Generate Android Signing Key (one-off)
 
@@ -9,11 +12,10 @@ on:
 
 permissions:
   contents: read
-  secrets: write
 
 jobs:
   generate:
-    name: generate and store signing key
+    name: generate signing material artifact
     runs-on: ubuntu-latest
     steps:
       - name: Setup JDK 17
@@ -22,19 +24,24 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Generate keypair and store secrets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate keystore and signing material
         run: |
           set -euo pipefail
+
           SP="$(openssl rand -base64 32 | tr -d '/+=')"
           KP="$(openssl rand -base64 32 | tr -d '/+=')"
+          ALIAS="lanchat"
           KEYSTORE_PATH="$RUNNER_TEMP/lanchat-next.jks"
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
 
+          # Defense in depth: mask values even though none of them is ever printed to the log.
+          echo "::add-mask::$SP"
+          echo "::add-mask::$KP"
+
+          # keytool output/stderr suppressed so no credential-dependent text reaches the log.
           keytool -genkeypair -v \
             -keystore "$KEYSTORE_PATH" \
-            -alias lanchat \
+            -alias "$ALIAS" \
             -keyalg RSA \
             -keysize 2048 \
             -validity 10000 \
@@ -44,11 +51,25 @@ jobs:
             >/dev/null 2>&1
 
           B64="$(base64 -w0 "$KEYSTORE_PATH")"
-          # 通过 stdin/--body 传递，不回显 SP / KP / base64 的任何内容。
-          gh secret set ANDROID_KEYSTORE_B64 --repo "$GITHUB_REPOSITORY" --body "$B64"
-          gh secret set ANDROID_STOREPASS     --repo "$GITHUB_REPOSITORY" --body "$SP"
-          gh secret set ANDROID_KEYPASS       --repo "$GITHUB_REPOSITORY" --body "$KP"
-          gh secret set ANDROID_KEY_ALIAS     --repo "$GITHUB_REPOSITORY" --body "lanchat"
+          echo "::add-mask::$B64"
+
+          # Restrictive mode; contents are intentional plaintext in the temporary artifact only.
+          ( umask 077
+            printf 'ANDROID_STOREPASS=%s\nANDROID_KEYPASS=%s\nANDROID_KEY_ALIAS=%s\n' \
+              "$SP" "$KP" "$ALIAS" > "$RUNNER_TEMP/signing.env"
+            printf '%s\n' "$B64" > "$RUNNER_TEMP/keystore.b64"
+          )
+          chmod 600 "$RUNNER_TEMP/signing.env" "$RUNNER_TEMP/keystore.b64"
 
           rm -f "$KEYSTORE_PATH"
-          echo "Signing key stored in repository secrets."
+          echo "::notice::Signing material uploaded as artifact 'android-signing-material'. Download it, set the four repo secrets locally with a PAT via gh secret set, verify with gh secret list, then DELETE this workflow file."
+
+      - name: Upload signing material artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-signing-material
+          path: |
+            ${{ runner.temp }}/signing.env
+            ${{ runner.temp }}/keystore.b64
+          retention-days: 1
+          if-no-files-found: error
