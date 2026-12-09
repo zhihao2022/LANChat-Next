@@ -442,7 +442,10 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
       throw new Error("发送失败: " + e.message);
     }
   } else {
-    // Web 端 - 通过 HTTP 上传（使用分块协议）
+    // Web 模式（浏览器）无法出示 mTLS 客户端证书，不能直连对端的 mTLS 端口。
+    // 浏览器直传 /api/upload 在 S6 之后已不可用，统一在入口禁用（桌面端走上面的 Tauri IPC 分支）。
+    throw new Error("Web 模式暂不支持发送文件：浏览器无法建立 mTLS 对等连接，请使用桌面端 / Android 版本");
+    // 以下代码为历史遗留的明文直连路径，保留仅为参考，运行时不会执行：
     const fileName = file.name;
     const fileSize = file.size;
 
@@ -992,36 +995,8 @@ async function apiRemoveCustomPeer(peer) {
     return data;
   }
 }
-/** 检查对方设备的自动下载是否开启 */
-async function apiCheckAutoDownload(peerAddr) {
-  try {
-    const resp = await fetch(`http://${peerAddr}/api/auto_download`);
-    if (resp.ok) {
-      const data = await resp.json();
-      return data.enabled !== false;
-    }
-  } catch (_) {}
-  return true; // 默认开启
-}
-
-/** 发送 file_request 到对方（请求开始发送文件） */
-async function apiRequestFile(senderAddr, senderMsgId, myAddr) {
-  const payload = { sender_msg_id: senderMsgId, receiver_addr: myAddr };
-  // 通过 HTTP 调用发送端的 /api/start_send
-  const resp = await fetch(`http://${senderAddr}/api/start_send`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    if (err.not_found) {
-      return { status: "not_found" };
-    }
-    throw new Error(err.error || "请求发送文件失败");
-  }
-  return await resp.json();
-}
+// 说明：历史遗留的 apiCheckAutoDownload / apiRequestFile 以明文 http:// 直连对端 mTLS 端口，
+// S6 后不可用且无调用点，已删除。文件传输统一走同源 /api/*（后端负责 mTLS）。
 
 /** 请求通知权限（按需调用，不在初始化时触发以避免 WebKit 警告） */
 async function requestNotificationPermission() {

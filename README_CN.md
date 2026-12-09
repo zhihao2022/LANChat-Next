@@ -1,7 +1,9 @@
 
-# LANChat
+# LANChat-Next
 
-> 一个跨平台的、无需注册的、支持文件传输的局域网聊天软件。
+> 一个跨平台的、无需注册的、支持文件传输的局域网聊天软件。独立二次开发发行版（版本 `0.2.0-beta.1`，应用标识 `com.lanchat.next`），基于 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留原始提交历史。
+>
+> ⚠️ 安全加固已完成（S0~S9，111 项测试通过），但**正式公开发布受 LICENSE 版权人确认阻断**，详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。仅建议在隔离网络验证。
 >
 > 🌐 [English Documentation](README.md)
 
@@ -80,6 +82,20 @@ make web-windows  # Web 端 Windows
 make help         # 查看帮助
 ```
 
+## 下载与安装
+
+当前为预发布（beta），正式 Release 地址待 LICENSE 版权人确认后公布。在此之前请勿从第三方渠道下载安装包。Windows x64 / ARM64 提供 NSIS 安装包（`.exe`），下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 与 Release 页 `SHA256SUMS.txt` 比对。安装包未做代码签名，SmartScreen 会提示，需手动选择「仍要运行」。
+
+## Web 模式限制（mTLS）
+
+S6 起，对等通信改为 HTTPS/WSS + mTLS + SPKI 指纹 pinning。浏览器无法出示客户端证书，**不能直连对端的 mTLS 端口**，因此 Web 模式（浏览器直连）目前有以下限制：
+
+- **发送文件不可用**：浏览器原本把分块直接 POST 到对端 `/api/upload`，现已在 UI 层禁用。需要发文件时请使用桌面端 / Android 版本。
+- **作为发送方响应「手动下载」不可用**：浏览器无法把文件字节直传给接收端。
+- 历史遗留的明文直连函数（`apiCheckAutoDownload` / `apiRequestFile`）已删除。
+
+Web 模式仍可用：文字消息、文件 offer/request、自动接收文件、图片/文件下载、WebSocket 事件——这些都走同源 `/api/*` 代理，由 Rust 后端代为建立 mTLS 连接。如需完整文件收发，请使用桌面端。
+
 ## 运行
 
 1. 启动服务（默认 `8888` 端口，可在设置中修改）：
@@ -153,8 +169,8 @@ sudo ufw allow 8888/udp
 
 桌面端和 Web 端共享同一个数据库：
 
-- **Linux**: `~/.local/share/com.lanchat.app/lanchat.db`
-- **Windows**: `%APPDATA%\com.lanchat.app\lanchat.db`
+- **Linux**: `~/.local/share/com.lanchat.next/lanchat.db`
+- **Windows**: `%APPDATA%\com.lanchat.next\lanchat.db`（LANChat-Next 与原版数据目录隔离，升级不会读取原版数据）
 
 可在设置面板中修改数据库路径，修改后需重启生效。路径存储在 `~/.config/lanchat/config.json`。
 
@@ -173,20 +189,20 @@ sudo ufw allow 8888/udp
 - [x] 主题切换功能
 - [x] Android 端适配
 - [x] 文本消息传输
-- [x] 文件传输功能
+- [x] 文件传输功能（桌面端 / Android；**Web 模式浏览器直发已禁用，见「Web 模式限制」**）
 - [x] Windows 端适配
 - [x] 单实例锁定功能
 - [x] 文件流式传输
 - [x] 根据系统内存动态调整文件分块大小
 - [x] 支持广播和组播
 - [x] Android 热点随机网段暴力覆盖
-- [x] Web 端文件消息点击直接下载
+- [x] Web 端文件消息点击直接下载（**发送侧 Web 模式不可用，见「Web 模式限制」**）
 - [x] 桌面端文件消息点击打开所在路径
 - [x] Android 端接收其他应用分享的文件并发送
 - [x] Android 端文件消息点击分享到其他应用
 - [x] 桌面端、Web 端支持拖拽文件发送
 - [x] 桌面端支持粘贴文件发送（零拷贝，Wayland 优先）
-- [x] Web 端支持粘贴文件发送
+- [x] Web 端支持粘贴文件发送（**Web 模式发送文件不可用，见「Web 模式限制」**）
 - [x] 图片消息自动预览
 - [x] 存在未读消息时红点标注
 - [x] 历史消息懒加载（滚动时触发加载历史消息）

@@ -1,11 +1,36 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-08（S9 收尾完成，本地可用版本已就绪）。
+> 最后更新：2026-12-09（LANChat-Next 0.2.0-beta.1 品牌统一 + 双实例端到端验证 + CI 精简；公开发布仍被 LICENSE 阻断）。
 
 ## 当前阶段
 
-**阶段：S0–S9 全部完成。本地开发/验证版本可用；公开发布仍被 LICENSE 版权人、代码签名、CI 首次联网构建三项人工事项阻断（不影响本地使用）。**
+**阶段：S0–S9 全部完成；本会话完成品牌统一（LANChat-Next / 0.2.0-beta.1 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。公开发布仍被 LICENSE 版权人未确认阻断（不影响本地开发）。**
+
+### 2026-12-09 本会话进展（HISTORY）
+
+- **品牌统一**：`src-tauri/Cargo.toml` v0.2.0-beta.1；`tauri.conf.json` productName=LANChat-Next / version=0.2.0-beta.1 / identifier=com.lanchat.next / window title；`src/index.html` title；`src-tauri/src/main.rs` 托盘 tooltip；`README.md` / `README_CN.md` / `AGENTS.md` / `sign-apk.sh` 同步；`.gitignore` 新增 config.json / .env / 证书私钥 / keystore / db 等敏感模式。
+- **Web 模式禁用不安全/不可用功能**：`src/js/api.js` 删除无调用的明文 `apiCheckAutoDownload` / `apiRequestFile`（直连 `http://${peerAddr}`）；`src/js/api.js` 的 Web 发送文件分支改为明确抛错（浏览器无法提供 mTLS 客户端证书）；`src/js/app.js` 的 `handleStartUpload` 在非 Tauri 环境早退并提示。README 增「Web 模式限制（mTLS）」小节说明可用/不可用功能。
+- **CI 精简**：`.github/workflows/build.yml` = cargo-audit（ignore RUSTSEC-2024-0436）+ windows-x64 / windows-arm64 双架构 NSIS 构建 + SHA256SUMS + artifacts；`.github/workflows/release.yml` = tag 触发 Pre-release（same 双架构 + 许可阻断声明 + 下载表 + 已知限制 + 上游致谢）；`android.yml` 仅改名前缀、保持手动触发、不入门槛。首版发布门槛 = audit 通过 + 双架构 NSIS 构建成功。
+- **质量门禁（改动后重跑）**：`cargo fmt --check` 干净；`cargo clippy --all-targets --features desktop -- -D warnings` 干净；`cargo test --all-targets --features desktop` **111 passed / 0 failed**；`cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis` 成功，产物 `LANChat-Next_0.2.0-beta.1_arm64-setup.exe`（3,028,389 B，SHA-256 `e8eb15fa096e83c11ce84e4eca7f636f8fbb34da97b7946325a603872389caec`），ARM64 `lanchat.exe` 7,811,584 B、`lanchat-web.exe` 4,534,272 B。
+- **两实例隔离端到端测试（本机 Windows ARM64，真实运行 lanchat-web.exe，非仅单测）**：见下方「2026-12-09 端到端实测」节。
+- **依赖安全审计**：本机 `cargo-audit` 未安装且网络受限（`schannel SEC_E_NO_CREDENTIALS`），不重复失败命令；改由 GitHub Actions `taiki-e/install-action` + `cargo audit` 承担（工作流已就绪，待 push 后触发）。
+- **敏感信息扫描**：工作区（排除 target）与 200 条提交历史均无真实密钥/token/私钥/聊天库公开。唯一低风险项为历史提交 `bfcf978` 曾硬编码 Android debug keystore 默认口令 `android`，已在 `3a8512b` 移除（历史保留，故仍可检索到）。
+- **gh 登录**：`zhihao2022`，scopes `gist/read:org/repo/workflow`，具备建仓+push+Release 权限。上游 `cap153/LANChat` 确认 `license=null`、无 LICENSE 文件、仅 README 一行无版权人 MIT 字样（见 docs/LICENSE_STATUS.md）。**因此未创建公开仓库、未改 remote、未 push、未打 tag、未发布 Release。**
+
+### 2026-12-09 端到端实测（真实运行两实例，非仅单测）
+
+方法：本机 ARM64 `lanchat-web.exe`，两套独立 DB 目录（%TEMP%\lanchat-e2e-a/b），A=UI 19000 / mTLS·UDP 19001 / 内部对等 19002，B=UI 19100 / mTLS·UDP 19101 / 内部对等 19102；用 .NET HttpWebRequest 带会话 Cookie 调 API（PowerShell `Invoke-WebRequest` 会改写 Cookie 头，改用 .NET）。跨端口通过 `/api/add_custom_peer` 单播心跳互指。
+
+- ✅ 两实例启动，UI `GET /` 200 且下发 `lanchat_session=<uuid>; HttpOnly; SameSite=Strict`。
+- ✅ 未认证 `/api/get_peers` 拒绝（`Invoke-WebRequest` 实测 403）；带 Cookie 200。
+- ✅ 自动发现：双方各看到对端 1 个 peer，`id`=设备指纹 DID、`addr`=对端 mTLS 端口、`is_offline=false`。
+- ✅ 文本消息：`POST /api/send_message`（A→B）返回 `{"success":true}`，B 的 `/api/chat_history/<A-DID>` 收到 `E2E-TEXT-HELLO-12345`，from_id=A 的 DID，status=sent。
+- ✅ 文件 offer：`POST /api/offer_file`（A→B）返回 success（WS 签名帧送达对端）；无浏览器 WS 客户端连接，故未验证后续 accept/下载链。
+- ✅ mTLS 强制：明文 HTTP 访问 19001/19101 被拒（非 HTTP 响应）；控制面仅回环。
+- ✅ 断线/重连：停止 B 后 A 的 peer 列表清空；用同 DB 重启 B 后 A 重新发现（last_seen 更新，is_offline=false）。
+- ⚠️ 环境限制：本机网络中间层把自播心跳反射为 `198.18.0.1:<port>` 且 nonce 重复，日志持续打印「丢弃可疑心跳: 重放的 nonce」——这是防重放按设计生效，非缺陷；自定义单播对等发现不受影响。
+- ❌ 未测：桌面端/Android 真实 GUI 上文件字节收发（本机无第二台真机、桌面 Tauri 需 GUI）；Web 模式文件发送已按设计禁用。文件完整链路已有 111 项单测（file_auth / file_integrity / upload 门禁）覆盖，但**未在两台设备间跑通文件字节传输**，不宣称文件传输已真机验证。
 
 ## 计划总览（可自主调整顺序）
 

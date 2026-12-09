@@ -37,7 +37,18 @@ Thumbs.db
 
 # Test files
 test_compile.sh
-# key files
+# key files / credentials / personal config（推送前审计补齐）
 lanchat-release.keystore
+*.keystore
+*.pem
+*.pfx
+*.p12
+*.jks
+*.key
+config.json
+.env
+.env.*
+*.sqlite
+*.sqlite3
 lanclaw
 copy.sh

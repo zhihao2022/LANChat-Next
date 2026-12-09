@@ -1,4 +1,4 @@
-# LANChat —— Android 构建（独立工作流，非主矩阵阻断项）
+# LANChat-Next —— Android 构建（独立工作流，非主矩阵阻断项）
 #
 # 与 build.yml/release.yml 分开的理由：
 #   - 需要 Android SDK + NDK + JDK 17 + aarch64-linux-android Rust 目标，环境与桌面差异大；
@@ -16,9 +16,8 @@
 name: Android Build
 
 on:
+  # Android 暂不作为发布门槛：只在手动触发时运行，不再随 v* tag 自动跑。
   workflow_dispatch:
-  push:
-    tags: ['v*']
 
 permissions:
   contents: read

@@ -1,15 +1,29 @@
-# LANChat
+# LANChat-Next
 
-> ⚠️ **安全状态：加固基本完成，仍待最终验证，暂不建议日常使用。**
-> P0-1 ~ P0-7 已修复（路径净化 / 无认证接口 / 存储型 XSS / 明文回退等），并新增 Ed25519 设备身份、TOFU 信任、mTLS + SPKI 指纹 pinning、WS 签名认证与文件传输授权绑定（S0~S7 完成，96 项测试通过）。
-> **剩余工作**：S8 可靠性（心跳/广播/大文件/DB 迁移）、S9 发布准备，以及正式发布前的 LICENSE 版权人确认。请在隔离网络完成验证后再考虑日常使用；详见 [docs/PROGRESS.md](docs/PROGRESS.md) 与 [docs/P0_REVIEW.md](docs/P0_REVIEW.md)。
+> ⚠️ **安全状态：加固已完成并进入最终验证；正式公开发布仍被 LICENSE 版权人确认阻断。**
+> P0-1 ~ P0-7 已修复（路径净化 / 无认证接口 / 存储型 XSS / 明文回退等），并新增 Ed25519 设备身份、TOFU 信任、mTLS + SPKI 指纹 pinning、WS 签名认证与文件传输授权绑定（S0~S7 完成）。S8 可靠性与 S9 发布准备已完成，111 项测试通过，fmt/clippy 干净。**请在隔离网络完成验证后再考虑日常使用**；详见 [docs/PROGRESS.md](docs/PROGRESS.md) 与 [docs/P0_REVIEW.md](docs/P0_REVIEW.md)。
 
 局域网内的即时通信与文件传输工具。**无注册、无中心服务器**：同一网段的设备通过 UDP 广播自动发现彼此，直连收发消息与文件，数据只在设备之间流动。
+
+本仓库是独立的二次开发发行版 **LANChat-Next**（版本 `0.2.0-beta.1`，应用标识 `com.lanchat.next`），基于上游 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留其原始提交历史；**不向上游提交 PR**。
+
+## 下载与安装
+
+当前版本为预发布（beta），正式 Release 地址待 LICENSE 版权人确认后公布。在此之前，**不要从第三方渠道下载本项目的安装包**。
+
+- Windows x64 / ARM64：NSIS 安装包（`.exe`）
+- 校验：下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe`，与 Release 页面的 `SHA256SUMS.txt` 比对。
+- 安装包**未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
+
+> 正式发布前需完成：确认版权人与补 `LICENSE`、首次 CI 产出双架构安装包、真机验证清单（[docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md)）。
+>
+> **仓库所有者可直接执行的发布步骤见 [docs/PUBLISH_UNBLOCK.md](docs/PUBLISH_UNBLOCK.md)**（含整段可复制的 PowerShell 命令：建仓 / 改 remote / push / 触发 CI / 打 tag 发布）。Agent 因授权证据不足未代执行这些操作。
 
 ## 特性
 
 - 自动发现同网段设备，无需手动配置地址
 - 点对点文字消息、文件传输、剪贴板共享
+- 设备身份（Ed25519）+ TOFU 信任 + mTLS/SPKI 指纹 pinning，局域网内对端默认不可信
 - 支持主题定制与多语言
 - 数据保存在本地 SQLite，无云端依赖
 
@@ -17,11 +31,21 @@
 
 | 平台 | 形态 | 状态 |
 | --- | --- | --- |
-| Linux | 桌面应用（Tauri v2） | 构建脚本已就绪，**未验证** |
-| Windows x64 | 桌面应用 + NSIS/MSI 安装包 | 构建脚本已就绪，**未验证** |
-| Windows ARM64 | 桌面应用 + NSIS/MSI 安装包 | **本机实测通过**（NSIS + MSI） |
-| Android | Tauri v2 移动端 | 构建流程未验证，暂不支持发布 |
-| 服务器 | 独立 Web 服务端（`lanchat-web`，Axum） | 已加固（mTLS / 认证），浏览器直连对等口受限（见 PROGRESS.md） |
+| Linux | 桌面应用（Tauri v2） | 构建脚本保留，**不在首版发布门槛内** |
+| Windows x64 | 桌面应用 + NSIS 安装包 | CI 构建目标，**构建脚本已就绪** |
+| Windows ARM64 | 桌面应用 + NSIS 安装包 | **本机实测通过**；CI 构建目标 |
+| Android | Tauri v2 移动端 | 工作流保留（手动触发），暂不发布 |
+| 服务器 | 独立 Web 服务端（`lanchat-web`，Axum） | 已加固（mTLS / 认证），浏览器直连对等口受限（见下节） |
+
+## Web 模式限制（mTLS）
+
+S6 起，对等通信改为 HTTPS/WSS + mTLS + SPKI 指纹 pinning。浏览器无法出示客户端证书，**不能直连对端的 mTLS 端口**，因此 Web 模式（浏览器直连）目前有以下限制：
+
+- **发送文件不可用**：浏览器原本把分块直接 POST 到对端 `/api/upload`，现已在 UI 层禁用。需要发文件时请使用桌面端 / Android 版本。
+- **作为发送方响应「手动下载」不可用**：浏览器无法把文件字节直传给接收端。
+- 历史遗留的明文直连函数（`apiCheckAutoDownload` / `apiRequestFile`）已删除。
+
+Web 模式仍可用：文字消息、文件 offer/request、自动接收文件、图片/文件下载、WebSocket 事件——这些都走同源 `/api/*` 代理，由 Rust 后端代为建立 mTLS 连接。如需完整文件收发，请使用桌面端。
 
 ## 从源码构建
 
@@ -40,24 +64,25 @@ cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsi
 
 前端无构建步骤：`src/` 目录本身就是产物（`tauri.conf.json` 中 `frontendDist: "../src"`），不需要 Node.js。
 
-CI 配置见 [.github/workflows/build.yml](.github/workflows/build.yml)（构建）与 [.github/workflows/release.yml](.github/workflows/release.yml)（tag 触发发布）。
+CI 配置见 [.github/workflows/build.yml](.github/workflows/build.yml)（构建 + cargo audit）与 [.github/workflows/release.yml](.github/workflows/release.yml)（tag 触发预发布）。Android 构建工作流 [.github/workflows/android.yml](.github/workflows/android.yml) 仅手动触发，**不是发布门槛**。
 
 ## 项目文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | 仓库导航、代码规范、安全不变量，**贡献前必读** |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前阶段与 P0 修复进度 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | 当前阶段与修复进度 |
 | [docs/P0_REVIEW.md](docs/P0_REVIEW.md) | 安全评审报告与全部待修问题 |
 | [docs/BUILD.md](docs/BUILD.md) | 构建、打包与验证说明 |
 | [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md) | 分阶段开发计划与开放决策 |
 | [docs/DEVICE_AUTH_DESIGN.md](docs/DEVICE_AUTH_DESIGN.md) | 设备身份与认证模型设计 |
+| [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) | 发布前真机验证清单 |
+| [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md) | 授权与版权核查状态（公开发布阻断项） |
+| [docs/PUBLISH_UNBLOCK.md](docs/PUBLISH_UNBLOCK.md) | 发布前剩余人工步骤（可复制 PowerShell 命令） |
 
 ## 许可证与版权
 
-**本仓库目前尚未包含 `LICENSE` 文件，版权归属待确认。**
-
-上游项目声明为 MIT，但本仓库的版权人与许可证文本尚未最终确认，因此暂不填写具体版权人，也不提供 `LICENSE` 文件。在其明确之前，本仓库不应被视为可按 MIT 条款使用。详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。
+**本仓库目前尚未包含 `LICENSE` 文件，版权归属待确认。** 上游项目 README 声称 MIT，但本仓库的版权人与许可证文本尚未最终确认，因此暂不填写具体版权人，也不提供 `LICENSE` 文件。在其明确之前，本仓库不应被视为可按 MIT 条款使用，也不应公开分发。详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。
 
 ## 来源与致谢
 

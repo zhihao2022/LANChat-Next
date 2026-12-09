@@ -36,7 +36,7 @@ if [ ! -f "$KEYSTORE" ]; then
         -validity 10000 \
         -storepass "$STOREPASS" \
         -keypass "$KEYPASS" \
-        -dname "CN=LANChat, OU=Dev, O=LANChat, L=City, S=State, C=CN"
+        -dname "CN=LANChat-Next, OU=Dev, O=LANChat-Next, L=City, S=State, C=CN"
 
     if [ $? -ne 0 ]; then
         echo "❌ 密钥库创建失败"

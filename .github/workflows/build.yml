@@ -1,18 +1,19 @@
-# LANChat —— 持续集成构建
+# LANChat-Next —— 持续集成（首版只要求 Windows x64 / ARM64 构建成功）
 #
-# 覆盖目标（三个 job 共用一套步骤，差别只在 matrix）：
-#   - windows-x64   x86_64-pc-windows-msvc   NSIS(.exe) + MSI(.msi)
-#   - windows-arm64 aarch64-pc-windows-msvc  NSIS(.exe) + MSI(.msi)，在 x64 runner 上交叉编译
-#   - linux-x64     x86_64-unknown-linux-gnu .deb + .rpm + 两个独立可执行文件
-# Android 单独在 android.yml（需 SDK/NDK/JDK 与签名 secret）。
+# 覆盖目标：
+#   - windows-x64   x86_64-pc-windows-msvc    NSIS
+#   - windows-arm64 aarch64-pc-windows-msvc   NSIS（在 x64 runner 上交叉编译）
+# Android / Linux / MSI 不作为首版发布门槛：
+#   - Android 见 android.yml（仅手动触发）
+#   - Linux / MSI 暂不纳入矩阵，待首版稳定后再加回
 #
 # 约定：
 #   - 前端无构建步骤。`src-tauri/tauri.conf.json` 里 `build.frontendDist = "../src"`，
 #     `src/` 本身就是产物，所以这里**没有** Node.js / npm / pnpm 步骤。
 #   - `cargo tauri build` 需要单独的 `tauri-cli`（构建工具，不是业务依赖）。
-#   - 所有构建命令都显式带 `--target`，这样产物固定落在
-#     `src-tauri/target/<target>/release/...`，Windows 与 Linux 的收集路径才能统一。
-#   - 每个 job 产出 `SHA256SUMS.txt`（Windows 用 Get-FileHash，Linux 用 sha256sum）。
+#   - 所有构建命令都显式带 `--target`，产物固定落在
+#     `src-tauri/target/<target>/release/...`。
+#   - 每个 job 产出 `SHA256SUMS.txt`（Get-FileHash）。
 
 name: Build
 
@@ -26,7 +27,6 @@ on:
 permissions:
   contents: read
 
-# 同一分支的新提交取消旧构建
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
@@ -36,57 +36,46 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit dependencies (RUSTSEC advisory DB)
+        working-directory: src-tauri
+        run: cargo audit --ignore RUSTSEC-2024-0436
+
   build:
     name: build (${{ matrix.id }})
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - id: windows-x64
-            os: windows-latest
             target: x86_64-pc-windows-msvc
-            bundles: nsis,msi
           - id: windows-arm64
-            os: windows-latest
             target: aarch64-pc-windows-msvc
-            bundles: nsis,msi
-          - id: linux-x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            bundles: deb,rpm
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 保留完整上游提交历史
 
-      # ------------------------------------------------------------- Linux ----
-      # 清单来源：Tauri v2 官方 Debian 前置条件 + 本项目的剪贴板依赖
-      # （wl-clipboard-rs 需要 wayland 头文件）+ reqwest 的 native-tls 需要 libssl-dev。
-      # 注意：这台开发机是 Windows ARM64，**Linux 这一套未在本机验证**，
-      # 若首次运行失败，优先核对 libwebkit2gtk-4.1 / libwayland 的版本。
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            libwayland-dev \
-            pkg-config \
-            build-essential \
-            rpm \
-            curl wget file
-
-      # -------------------------------------------------------------- Rust ----
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          # Windows ARM64 需要在 x64 runner 上显式添加交叉编译目标
           targets: ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
@@ -95,12 +84,6 @@ jobs:
           workspaces: src-tauri
           key: ${{ matrix.id }}
 
-      # ---------------------------------------------------------- tauri-cli ---
-      # tauri-cli 不在 taiki-e/install-action 的内置工具清单里；该 action 对清单外的
-      # 工具会回退到 cargo-binstall（TOOLS.md 明示）。tauri-cli 的 Cargo.toml 带
-      # [package.metadata.binstall]，理论上能直接拉预编译包。
-      # 但这条快速路径并非 100% 保证，所以失败时用 cargo install 兜底（约 5-10 分钟）。
-      # 版本写法用 `@2` 而不是 `@^2`：该 action 不接受插入符。
       - name: Install tauri-cli (fast path)
         id: tauri_cli_fast
         uses: taiki-e/install-action@v2
@@ -112,88 +95,35 @@ jobs:
         if: steps.tauri_cli_fast.outcome != 'success'
         run: cargo install tauri-cli --version "^2" --locked
 
-      # ------------------------------------------------------------- SBOM ----
-      # 每个平台生成 CycloneDX JSON 清单，随产物一起上传并计入 SHA256SUMS。
-      # taiki-e 的快速路径失败时回退到 cargo install（约 1-2 分钟）。
-      - name: Install cargo-cyclonedx
-        id: cyclonedx_fast
-        continue-on-error: true
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-cyclonedx
-
-      - name: "Install cargo-cyclonedx (cargo install fallback)"
-        if: steps.cyclonedx_fast.outcome != 'success'
-        run: cargo install cargo-cyclonedx --locked
-
       - name: Verify toolchain
         run: |
           rustc --version
-          cargo --version
           cargo tauri --version
-          cargo cyclonedx --version
 
-      # ------------------------------------------------------------- 编译 ------
-      # 桌面端 release 二进制（也是后面 bundler 的输入，不会重复编译）
       - name: Build desktop binary
         working-directory: src-tauri
         run: cargo build --release --bin lanchat --features desktop --target ${{ matrix.target }}
 
-      # Web 服务端（无 GUI 依赖：--no-default-features 关掉 desktop）
       - name: Build web server binary
         working-directory: src-tauri
         run: cargo build --release --bin lanchat-web --features web --no-default-features --target ${{ matrix.target }}
 
-      # ------------------------------------------------------------- 打包 ------
-      # Windows：NSIS + MSI。MSI 用 WiX，首次构建会联网下载 WiX 3.14。
-      # 本机 ARM64 上原生构建 NSIS + MSI 均实测通过；但 CI 是在 x64 runner 上
-      # **交叉编译** ARM64，这条路径未在本机验证。若 MSI 交叉打包失败
-      # （WiX 对交叉目标的支持有限），可先退化为只出 NSIS：
-      #   windows-arm64 的 bundles 改成 nsis
-      - name: Package Windows installers
-        if: runner.os == 'Windows'
+      - name: Package Windows NSIS installer
         working-directory: src-tauri
-        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
 
-      - name: Package Linux installers
-        if: runner.os == 'Linux'
-        working-directory: src-tauri
-        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-
-      # ----------------------------------------------------------- 收集产物 ----
-      # 统一收集到仓库根的 dist/，便于算校验和与上传
-      - name: Stage artifacts (Windows)
-        if: runner.os == 'Windows'
+      - name: Stage artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
           Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
-          Copy-Item -Path "$bundle/msi/*.msi"  -Destination dist -Force
+          Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-web.exe" -Destination dist -Force
           Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
           }
 
-      - name: Stage artifacts (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat"     dist/lanchat-linux-x64
-          cp -v "src-tauri/target/${{ matrix.target }}/release/lanchat-web" dist/lanchat-web-linux-x64
-          cp -v src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb dist/
-          cp -v src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm dist/
-          ls -l dist
-
-      # ----------------------------------------------------------- SBOM -------
-      - name: Generate SBOM (CycloneDX JSON)
-        working-directory: src-tauri
-        run: cargo cyclonedx --format json --output "../dist/bom-${{ matrix.id }}.json"
-
-      # ----------------------------------------------------------- 校验和 ------
-      # 输出格式与 `sha256sum -c SHA256SUMS.txt` 兼容：小写十六进制 + 两空格 + 文件名
-      - name: Generate SHA-256 checksums (Windows)
-        if: runner.os == 'Windows'
+      - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
           $files = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name
@@ -204,30 +134,10 @@ jobs:
           $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
 
-      - name: Generate SHA-256 checksums (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          cd dist
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
-            | sort | xargs -r sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-
-      # ----------------------------------------------------------- 上传 -------
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lanchat-${{ matrix.id }}
+          name: lanchat-next-${{ matrix.id }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
-
-# ---------------------------------------------------------------------------
-# Android 构建
-#
-# `cargo tauri android build --target aarch64` 额外需要 SDK/NDK/JDK17 与签名密钥，
-# 与桌面端打包流程差异大，故单独放在 android.yml，并给该 job 标
-# `continue-on-error: true`，只作为"能编过"的信号，不阻断 Windows/Linux 主矩阵。
-# 签名 keystore 走 secret（sign-apk.sh 从环境变量读口令，禁止硬编码）。
-# ---------------------------------------------------------------------------

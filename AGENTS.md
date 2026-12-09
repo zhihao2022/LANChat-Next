@@ -8,7 +8,8 @@ LANChat 是一个局域网即时通信与文件传输应用，无注册、无中
 
 - 平台：Linux 桌面、Windows 桌面（x64 / ARM64）、Android、独立 Web 服务端
 - 技术栈：Rust 2021 + Axum + SQLx/SQLite + tokio-tungstenite；桌面外壳为 Tauri v2；前端为原生 JS（无构建步骤，`src/` 即产物）
-- 版本：`0.1.5`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
+- 版本：`0.2.0-beta.1`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
+- 独立发行版名称：`LANChat-Next`，应用标识 `com.lanchat.next`（与原版 `com.lanchat.app` 隔离，数据目录独立）。上游为 `cap153/LANChat`；公开分发仍受 LICENSE 版权人未确认阻断，见 `docs/LICENSE_STATUS.md`。
 
 **安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
 

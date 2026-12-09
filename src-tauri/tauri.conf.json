@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "LANChat",
-  "version": "0.1.5",
-  "identifier": "com.lanchat.app", 
+  "productName": "LANChat-Next",
+  "version": "0.2.0-beta.1",
+  "identifier": "com.lanchat.next", 
   "build": {
     "frontendDist": "../src"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
 				"label": "main",
-        "title": "LANChat",
+        "title": "LANChat-Next",
         "width": 900,
         "height": 700,
         "resizable": true

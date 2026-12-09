@@ -550,6 +550,11 @@ async function startUnreadMessageCheck() {
 
 // 处理 start_upload 事件（Web 端手动下载：浏览器上传文件到接收端）
 async function handleStartUpload(data) {
+  // Web 模式下浏览器无法直连对端 mTLS 端口（需要客户端证书），禁用手动下载的上传半段。
+  if (!window.__TAURI__) {
+    console.warn("[JS-App] Web 模式不支持直连上传（mTLS），忽略 start_upload");
+    return;
+  }
   const upload = window.__pendingUploads?.[data.sender_msg_id];
   if (!upload) {
     console.error("[JS-App] start_upload: 找不到待上传文件，msg_id=", data.sender_msg_id);
