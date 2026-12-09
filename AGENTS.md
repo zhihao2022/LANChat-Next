@@ -8,12 +8,12 @@ LANChat 是一个局域网即时通信与文件传输应用，无注册、无中
 
 - 平台：Linux 桌面、Windows 桌面（x64 / ARM64）、Android、独立 Web 服务端
 - 技术栈：Rust 2021 + Axum + SQLx/SQLite + tokio-tungstenite；桌面外壳为 Tauri v2；前端为原生 JS（无构建步骤，`src/` 即产物）
-- 版本：`0.2.0-beta.1`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
+- 版本：`0.2.0-beta.2`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
 - 独立发行版名称：`LANChat-Next`，应用标识 `com.lanchat.next`（与原版 `com.lanchat.app` 隔离，数据目录独立）。上游为 `cap153/LANChat`；公开分发仍受 LICENSE 版权人未确认阻断，见 `docs/LICENSE_STATUS.md`。
 
 **安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
 
-> ⚠️ **当前状态：0.2.0-beta.1 预发布候选。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`），但这是 beta 版本，**尚未完成两台真机 GUI 的完整文件传输验证**；仍建议在隔离环境验证，不要作为正式版对外分发。公开分发另受 LICENSE 版权人未确认阻断（见 `docs/LICENSE_STATUS.md`、`docs/PUBLISH_UNBLOCK.md`）。
+> ⚠️ **当前状态：0.2.0-beta.2 预发布候选。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`），但这是 beta 版本，**尚未完成两台真机 GUI 的完整文件传输验证**；仍建议在隔离环境验证，不要作为正式版对外分发。公开分发另受 LICENSE 版权人未确认阻断（见 `docs/LICENSE_STATUS.md`、`docs/PUBLISH_UNBLOCK.md`）。
 
 ## 2. 架构地图
 

@@ -1,4 +1,4 @@
-package com.lanchat.app
+package com.lanchat.next
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -24,7 +24,7 @@ class FdContentProvider : ContentProvider() {
 
     /**
      * 第三方 App 读取文件时触发。
-     * URI 格式: content://com.lanchat.app.fdprovider/{msg_id}/{file_name}
+     * URI 格式: content://com.lanchat.next.fdprovider/{msg_id}/{file_name}
      */
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val msgIdStr = uri.pathSegments.firstOrNull()

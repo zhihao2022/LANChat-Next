@@ -8,17 +8,17 @@
 
 - [ ] LICENSE 版权人/年份已确认，`LICENSE` 文件已补齐，`Cargo.toml` 补 `license` / `repository`，README 链接生效（见 `docs/LICENSE_STATUS.md`）。**未满足不得创建正式 tag。**
 - [ ] `cargo audit` 无高危告警（S6 改了 `Cargo.toml`：x509-parser 提为正式依赖、reqwest 切 rustls-tls；CI 或本地安装 `cargo-audit` 后执行）。
-- [ ] `src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 的 `version` 一致（当前 `0.1.5`），与拟发布 tag（如 `v0.1.5`）一致。
+- [ ] `src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 的 `version` 一致（当前 `0.2.0-beta.2`），与拟发布 tag（如 `v0.2.0-beta.2`）一致。
 - [ ] `docs/PROGRESS.md` 状态与实际一致；工作流中的维护者备忘已核对。
 
 ## 1. Windows ARM64 真机验证（本机为 Windows on ARM64，可原生验证）
 
-安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat_0.1.5_arm64-setup.exe`
-与 `.../msi/LANChat_0.1.5_arm64_en-US.msi`。安装后在隔离局域网用两台设备验证：
+安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.2_arm64-setup.exe`
+与 `.../msi/LANChat-Next_0.2.0-beta.2_arm64_en-US.msi`。安装后在隔离局域网用两台设备验证：
 
 | # | 项目 | 验证点 | 结果 |
 |---|---|---|---|
-| 1 | 启动 | NSIS 与 MSI 各自安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.1.5` | ☐ |
+| 1 | 启动 | NSIS 与 MSI 各自安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.2` | ☐ |
 | 2 | WebView2 | 界面完整渲染、无白屏、字体/图标正常（ARM64 WebView2 需为 ARM64 版本） | ☐ |
 | 3 | UDP 发现 | 同一 /24 子网的两台设备互相发现；跨网段/热点网段兜底；关防火墙后仍可发现；30% 模拟丢包下 60s 内不掉线 | ☐ |
 | 4 | 心跳容错 | 单包丢失/乱序不误判离线；连续静默 ≥6s 才置灰；重启对端后自动恢复在线 | ☐ |

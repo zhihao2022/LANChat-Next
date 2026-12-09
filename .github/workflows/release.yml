@@ -5,11 +5,11 @@
 #    不要把本工作流产出的产物对外分发。本文件先准备好，实际发布由所有者决定。
 #
 # 触发方式：
-#   - push 形如 v0.2.0-beta.1 的 tag
+#   - push 形如 v0.2.0-beta.2 的 tag
 #   - 或 workflow_dispatch（指定已存在的 tag；留空则只构建、不发布）
 #
-# 首版发布门槛：依赖审计通过 + Windows x64 / ARM64 NSIS 构建成功。
-# Android / Linux / MSI 暂不作为发布门槛。
+# 发布门槛：依赖审计通过 + Windows x64 / ARM64 NSIS 构建成功 + Android ARM64 签名 APK 构建成功。
+# Linux / MSI 暂不作为发布门槛。
 
 name: Release
 
@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已存在的 tag（例如 v0.2.0-beta.1）。留空则只构建、不发布 Release。'
+        description: '已存在的 tag（例如 v0.2.0-beta.2）。留空则只构建、不发布 Release。'
         required: false
         type: string
 
@@ -49,6 +49,13 @@ jobs:
       - name: Audit dependencies (RUSTSEC advisory DB)
         working-directory: src-tauri
         run: cargo audit --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0339 --ignore RUSTSEC-2026-0524 --ignore RUSTSEC-2026-0185 --ignore RUSTSEC-2026-0340 --ignore RUSTSEC-2026-0523 --ignore RUSTSEC-2026-0342 --ignore RUSTSEC-2026-0338 --ignore RUSTSEC-2026-0538 --ignore RUSTSEC-2026-0235 --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0381
+
+  # Android 签名 APK 作为发布门槛：失败则 release 不发布。
+  android:
+    name: android (aarch64 signed APK)
+    needs: audit
+    uses: ./.github/workflows/android.yml
+    secrets: inherit
 
   build:
     name: build (${{ matrix.id }})
@@ -141,7 +148,7 @@ jobs:
 
   release:
     name: publish pre-release
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     # 手动触发且未填 tag 时只构建、不发布
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -195,7 +202,7 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## LANChat-Next 0.2.0-beta.1（预发布）
+            ## LANChat-Next 0.2.0-beta.2（预发布）
 
             首个公开预发布。加固内容：Ed25519 设备身份 + TOFU 信任 + UDP v2 心跳验签/防重放、
             控制面/对等面分离 + WS 签名认证 + 会话 Cookie、rustls HTTPS/WSS + mTLS + SPKI pinning、
@@ -205,18 +212,25 @@ jobs:
 
             | 架构 | 安装包 |
             | --- | --- |
-            | Windows x64 | `LANChat-Next_0.2.0-beta.1_x64-setup.exe` |
-            | Windows ARM64 | `LANChat-Next_0.2.0-beta.1_arm64-setup.exe` |
+            | Windows x64 | `LANChat-Next_0.2.0-beta.2_x64-setup.exe` |
+            | Windows ARM64 | `LANChat-Next_0.2.0-beta.2_arm64-setup.exe` |
+            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.2_arm64.apk` |
 
             校验：见 `SHA256SUMS.txt`，Windows 下运行
             `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 比对。
+
+            Android APK 使用仓库 Secret 中的发布密钥签名（非 debug 签名），仅含 arm64-v8a 原生库；
+            签名证书指纹见 `APKSIGNER_VERIFY.txt`。安装方式：
+            `adb install LANChat-Next_0.2.0-beta.2_arm64.apk`，或把 APK 复制到手机后点击安装
+            （需在系统设置中允许安装未知来源应用）。
 
             ### 已知限制
 
             - **安装包未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
             - **Web 模式（浏览器）发送文件不可用**：浏览器无法提供 mTLS 客户端证书，不能直连对端 mTLS 端口。请使用桌面端 / Android 发送文件。
+            - **Android ↔ Windows 真机互联验证进行中（pending real-device verification）**：发布时维护者尚未完成两台真机（Android 与 Windows）之间的完整文件传输验证，不宣称已通过；后续以实际设备验证为准。
             - 本版本为 beta，仅建议在隔离局域网内验证；请在确认 LICENSE 版权归属后再考虑正式分发。
-            - Android / Linux / MSI 不在首版发布门槛内。
+            - Linux / MSI 不在本次发布门槛内。
 
             ### 来源
 
@@ -232,10 +246,11 @@ jobs:
 #    a. 确认 LICENSE 版权人并补齐 LICENSE（docs/LICENSE_STATUS.md）—— 未解决前不要分发
 #    b. src-tauri/Cargo.toml 与 src-tauri/tauri.conf.json 两处 version 同步
 #    c. docs/PROGRESS.md 的修复状态
-#    d. 依赖审计（cargo audit）通过、Windows 双架构 NSIS 构建成功
+#    d. 依赖审计（cargo audit）通过、Windows 双架构 NSIS 构建成功、Android ARM64 签名 APK 构建成功
 #    e. 核对 SHA256SUMS.txt 齐全
 #    f. 真机验证清单见 docs/RELEASE_VERIFICATION.md
 #
 # 2. 不向上游（https://github.com/cap153/LANChat）发 PR，本仓库是独立发布的下游 fork。
-# 3. 签名：本工作流产出的安装包未做代码签名，属于独立议题。
+# 3. 签名：Windows 安装包未做代码签名（独立议题）；Android APK 已用仓库 Secret 中的发布密钥签名，
+#    证书指纹随产物发布（APKSIGNER_VERIFY.txt）。真机互联验证进行中，勿宣称已通过。
 # ---------------------------------------------------------------------------

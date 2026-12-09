@@ -1524,7 +1524,7 @@ pub async fn share_file_to_other_app(
         // 从 FD 缓存中获取文件名，让第三方 App 能识别文件类型
         let file_name = crate::android_fd::get_cached_file_name(msg_id_i64)
             .unwrap_or_else(|| "file".to_string());
-        format!("content://com.lanchat.app.fdprovider/{msg_id}/{file_name}")
+        format!("content://com.lanchat.next.fdprovider/{msg_id}/{file_name}")
     } else {
         filePath.clone()
     };

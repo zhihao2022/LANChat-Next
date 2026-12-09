@@ -136,11 +136,11 @@ pub async fn init_db_standalone(custom_path: Option<PathBuf>) -> Result<Pool<Sql
     let app_dir = if let Some(path) = custom_path {
         path
     } else {
-        // Windows: C:\Users\用户名\AppData\Roaming\com.lanchat.app
-        // Linux: /home/用户名/.local/share/com.lanchat.app
-        // macOS: /Users/用户名/Library/Application Support/com.lanchat.app
+        // Windows: C:\Users\用户名\AppData\Roaming\com.lanchat.next
+        // Linux: /home/用户名/.local/share/com.lanchat.next
+        // macOS: /Users/用户名/Library/Application Support/com.lanchat.next
         dirs::data_dir()
-            .map(|p| p.join("com.lanchat.app"))
+            .map(|p| p.join("com.lanchat.next"))
             .unwrap_or_else(|| {
                 // 如果实在拿不到系统路径（极罕见），回退到当前目录下的 data 文件夹
                 eprintln!("[DB] 无法获取系统数据目录，回退到本地路径");

@@ -1,4 +1,4 @@
-package com.lanchat.app
+package com.lanchat.next
 
 import android.app.Activity
 import android.app.ActivityManager
@@ -52,7 +52,7 @@ class ShareActivity : Activity() {
         
         for (task in runningTasks) {
             val taskInfo = task.taskInfo
-            if (taskInfo.baseActivity?.className == "com.lanchat.app.MainActivity") {
+            if (taskInfo.baseActivity?.className == "com.lanchat.next.MainActivity") {
                 println("[ShareActivity] 检测到 MainActivity 正在运行")
                 return true
             }
@@ -64,7 +64,7 @@ class ShareActivity : Activity() {
     
     private fun notifyMainActivity() {
         // 发送广播通知 MainActivity
-        val intent = Intent("com.lanchat.app.SHARE_RECEIVED")
+        val intent = Intent("com.lanchat.next.SHARE_RECEIVED")
         sendBroadcast(intent)
         
         // 【修复】Android 14 跨任务栈拉起 Activity 需要正确的 Flags

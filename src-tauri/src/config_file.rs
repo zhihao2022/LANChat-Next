@@ -15,7 +15,7 @@ pub struct Config {
 /// Linux:   ~/.config/lanchat/config.json
 /// macOS:   ~/Library/Application Support/lanchat/config.json
 /// Windows: %APPDATA%\lanchat\config.json
-/// Android: /data/data/com.lanchat.app/.config/lanchat/config.json
+/// Android: /data/data/com.lanchat.next/.config/lanchat/config.json
 fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| {
@@ -79,7 +79,7 @@ pub fn resolve_db_dir(stored: &str) -> PathBuf {
 /// 获取平台默认的数据库目录（Web 端）
 pub fn get_default_db_dir() -> PathBuf {
     dirs::data_dir()
-        .map(|p| p.join("com.lanchat.app"))
+        .map(|p| p.join("com.lanchat.next"))
         .unwrap_or_else(|| PathBuf::from(".").join("data"))
 }
 

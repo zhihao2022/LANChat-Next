@@ -1,23 +1,37 @@
-# LANChat-Next —— Android 构建（独立工作流，非主矩阵阻断项）
+# LANChat-Next —— Android ARM64 签名 APK 构建（发布门槛之一）
 #
-# 与 build.yml/release.yml 分开的理由：
-#   - 需要 Android SDK + NDK + JDK 17 + aarch64-linux-android Rust 目标，环境与桌面差异大；
-#   - 签名 keystore 必须走 secret，一旦泄漏无法撤回；
-#   - 本机（Windows ARM64）无法验证 Android 构建，CI 上是首次跑通。
-# 因此本 job 标 continue-on-error: true：只作为"能编过"的信号，不阻断 Windows/Linux 主发布。
+# 触发：workflow_dispatch 或 workflow_call（由 release.yml 以 uses: 调用）。
+# tag push 统一由 release.yml 处理，本工作流不再自行响应 tag。
 #
-# 触发：workflow_dispatch 或 v* tag。发布正式 APK 前须确认 LICENSE 版权人（见 release.yml 顶部）。
-# 所需 secret（在仓库 Settings → Secrets → Actions 配置）：
-#   ANDROID_KEYSTORE_B64  base64 编码的 release keystore（不要提交 .keystore 文件）
+# ⚠️ 本工作流不允许静默降级：构建、签名、校验任何一步失败都必须让 job 失败；
+#    未配置签名 secret 时直接失败，绝不产出未签名 APK。
+#
+# 所需 secret（仓库 Settings → Secrets → Actions）：
+#   ANDROID_KEYSTORE_B64  base64 编码的 release keystore
 #   ANDROID_STOREPASS     keystore 口令
 #   ANDROID_KEYPASS       key 口令
 #   ANDROID_KEY_ALIAS     key 别名（可选，默认 lanchat）
+# 签名密钥只存在于 GitHub Secrets 中，绝不入库、不进日志；生成方式见
+# .github/workflows/generate-android-key.yml（一次性，生成后应删除该工作流）。
 
 name: Android Build
 
 on:
-  # Android 暂不作为发布门槛：只在手动触发时运行，不再随 v* tag 自动跑。
   workflow_dispatch:
+  workflow_call:
+    secrets:
+      ANDROID_KEYSTORE_B64:
+        description: 'base64 编码的 release keystore'
+        required: false
+      ANDROID_STOREPASS:
+        description: 'keystore 口令'
+        required: false
+      ANDROID_KEYPASS:
+        description: 'key 口令'
+        required: false
+      ANDROID_KEY_ALIAS:
+        description: 'key 别名（默认 lanchat）'
+        required: false
 
 permissions:
   contents: read
@@ -30,15 +44,10 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
-# 注意：secrets 不能直接在 step 的 if 中引用，因此把 keystore secret 提升到 job 级 env，
-# 让 "Decode / Sign" 步骤的 `if: env.ANDROID_KEYSTORE_B64 != ''` 生效。
-# 未配置 secret 时两步骤自动跳过，产出未签名 APK（仅作"能编过"信号）。
-
 jobs:
   android:
-    name: android (aarch64 APK)
+    name: android (aarch64 signed APK)
     runs-on: ubuntu-latest
-    continue-on-error: true
     env:
       ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
       LANCHAT_STOREPASS: ${{ secrets.ANDROID_STOREPASS }}
@@ -49,6 +58,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 早失败：任何签名材料缺失都直接终止，避免“能编过但没签名”的假绿。
+      - name: Fail early when signing secrets are missing
+        run: |
+          set -euo pipefail
+          test -n "$ANDROID_KEYSTORE_B64" || { echo "ERROR: ANDROID_KEYSTORE_B64 is empty; refusing to build an unsigned APK." >&2; exit 1; }
+          test -n "$LANCHAT_STOREPASS" || { echo "ERROR: ANDROID_STOREPASS is empty; refusing to build an unsigned APK." >&2; exit 1; }
+          test -n "$LANCHAT_KEYPASS" || { echo "ERROR: ANDROID_KEYPASS is empty; refusing to build an unsigned APK." >&2; exit 1; }
+          echo "Signing secrets are configured."
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
@@ -58,17 +76,22 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android NDK
-        # Tauri Android 需要 NDK；版本需与项目 tauri 依赖匹配（随官方模板走 26.x）
+      - name: Install Android NDK / platform / build-tools
+        # NDK 版本随 Tauri 官方模板（26.x）；build-tools 34.0.0 提供 apksigner / aapt。
         run: sdkmanager "ndk;26.1.10909125" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - name: Install tauri-cli
+      - name: Install tauri-cli v2
         run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo tauri --version
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -85,38 +108,56 @@ jobs:
 
       - name: Build Android APK (aarch64)
         working-directory: src-tauri
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-        run: cargo tauri android build --target aarch64
+        run: cargo tauri android build --apk --target aarch64
 
+      # 解码到 $RUNNER_TEMP（仓库外），通过 GITHUB_ENV 把路径交给后续步骤的 sign-apk.sh。
+      # 不回显 base64、口令或任何派生内容。
       - name: Decode signing keystore
-        if: env.ANDROID_KEYSTORE_B64 != ''
-        run: echo "$ANDROID_KEYSTORE_B64" | base64 -d > lanchat-release.keystore
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/lanchat-release.jks"
+          echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+          echo "LANCHAT_KEYSTORE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "Keystore decoded to \$RUNNER_TEMP (contents not printed)."
 
-      - name: Sign APK
-        if: env.ANDROID_KEYSTORE_B64 != ''
-        env:
-          LANCHAT_KEYSTORE: lanchat-release.keystore
-        run: bash sign-apk.sh
+      - name: Sign APK with sign-apk.sh
+        run: |
+          set -euo pipefail
+          bash sign-apk.sh
+          test -s lanchat-aarch64.apk || { echo "ERROR: signed APK lanchat-aarch64.apk not found." >&2; exit 1; }
+
+      # apksigner verify 成功 = 签名有效；--print-certs 输出公开证书，作为发布证据留存。
+      - name: Verify signed APK (apksigner)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs lanchat-aarch64.apk \
+            | tee dist/APKSIGNER_VERIFY.txt
+          echo "apksigner verify: OK"
+
+      # aapt dump badging | head -20 的严格版：先落盘避免 head 触发 SIGPIPE，再 grep 关键字段。
+      - name: Verify APK metadata (package / version / arm64-v8a)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BADGING="$RUNNER_TEMP/aapt_badging.txt"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging lanchat-aarch64.apk > "$BADGING"
+          head -20 "$BADGING"
+          cp "$BADGING" dist/AAPT_BADGING.txt
+          grep -q "package: name='com.lanchat.next'" "$BADGING" \
+            || { echo "ERROR: unexpected package name (expected com.lanchat.next)." >&2; exit 1; }
+          grep -q "versionName='0.2.0-beta.2'" "$BADGING" \
+            || { echo "ERROR: unexpected versionName (expected 0.2.0-beta.2)." >&2; exit 1; }
+          grep -q "native-code: 'arm64-v8a'" "$BADGING" \
+            || { echo "ERROR: native-code arm64-v8a not found." >&2; exit 1; }
+          echo "APK metadata check: OK"
 
       - name: Stage artifacts
         run: |
           set -euo pipefail
           mkdir -p dist
-          if [ -f lanchat-aarch64.apk ]; then
-            cp -v lanchat-aarch64.apk dist/
-          else
-            cp -v src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk dist/ 2>/dev/null || true
-          fi
-          ls -l dist
-
-      - name: Generate SBOM (CycloneDX JSON)
-        working-directory: src-tauri
-        run: cargo install cargo-cyclonedx --locked && cargo cyclonedx --format json --output "../dist/bom-android.json"
-
-      - name: Generate SHA-256 checksums
-        run: |
-          set -euo pipefail
+          test -s lanchat-aarch64.apk || { echo "ERROR: signed APK missing; nothing to stage." >&2; exit 1; }
+          cp lanchat-aarch64.apk "dist/LANChat-Next_0.2.0-beta.2_arm64.apk"
           cd dist
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
             | sort | xargs -r sha256sum > SHA256SUMS.txt
@@ -125,17 +166,19 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lanchat-android
+          name: lanchat-next-release-android
           path: dist/
-          if-no-files-found: warn
-          retention-days: 14
+          if-no-files-found: error
+          retention-days: 30
 
 # ---------------------------------------------------------------------------
 # 维护者备忘
 #
-# 1. 首次运行大概率需要调整：
-#    - NDK 版本（Android NDK 26.1.10909125 与 tauri 依赖要对得上）；
-#    - Tauri Android 模板初始化后可能需要在 gen/android 里确认 applicationId、SDK 版本。
-# 2. 未配置 secret 时构建仍会产出未签名 APK（sign 步骤跳过），可作为"能编过"信号。
-# 3. 正式发布 APK 前须补齐 LICENSE 并确认版权人。
+# 1. 签名密钥只保存在 GitHub Secrets（仓库外），任何情况下都不要把 keystore /
+#    base64 / 口令写进仓库、日志或 artifact。首次使用前须配置四个 secret。
+# 2. 本 job 没有 continue-on-error；stage 步骤也没有 `|| true`：没有签名 APK
+#    就失败，release.yml 的 `needs: [build, android]` 会因此阻断发布。
+# 3. 校验失败（包名 / 版本 / arm64-v8a 不符）同样会让 job 失败，避免发错包。
+# 4. 正式对外分发前仍须确认 LICENSE 版权人（见 docs/LICENSE_STATUS.md）。
+# 5. Android ↔ Windows 真机互联尚未验证，见 release 正文“真机互联验证进行中”。
 # ---------------------------------------------------------------------------

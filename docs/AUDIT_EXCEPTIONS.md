@@ -37,3 +37,32 @@
 
 `build.yml` 与 `release.yml` 的审计步骤使用完全相同的 `--ignore` 列表（见文件中的 `Audit dependencies` 步骤）。
 `release` job 依赖 `build`，`build` 依赖 `audit`，因此审计失败会阻断发布。
+
+## Android 依赖图重新评估（2026-12-09）
+
+随着 Android ARM64 签名 APK 进入发布门槛，对上表 15 个 `--ignore` 逐条重新核对 Android 目标是否触达。
+
+**方法**：`cargo tree --target aarch64-linux-android -i <crate>`（按 crate 反向查依赖链），
+对照 `Cargo.lock` 中的版本与工作流审计步骤的 `--ignore` 列表。
+`cargo audit` 在本地未安装，未在本地运行；验证只在 CI（`build.yml` / `release.yml` 的
+`Audit dependencies` 步骤）进行。
+
+**确实进入 Android 依赖图的 crate**（仍是本项目的运行时依赖，但上表理由对 Android 同样成立）：
+
+- `curve25519-dalek` 4.1.3（经 `ed25519-dalek`）：Android 为 ARM64，无 AVX-512 后端，默认 u64 后端不触发公告。
+- `libsqlite3-sys` 0.30.1（经 `sqlx`）：仅参数化访问本地 SQLite，不接受外部 DB 文件。
+- `webpki-roots` 1.0.7（经 `reqwest` / `hyper-rustls`）：TLS 使用自定义 SPKI 指纹 pinning verifier，不走 webpki 根证书链校验。
+- `ring` / `rustls` / `tokio-rustls` / `rcgen`：确在 Android 图中，但 15 个 `--ignore` 目标中没有任何一条公告针对这些 crate（公告指向的是 curve25519-dalek、libsqlite3-sys、quick-xml、quinn、rkyv、rsa、webpki-roots），因此无需新增或移除例外。
+
+**在 `Cargo.lock` 中但不在 Android 依赖图中的 crate**（Android 侧不存在对应攻击面）：
+
+- `quinn-proto` / `quinn-udp`：HTTP/3（QUIC）未启用，reqwest 走 HTTP/1.1 over TCP + rustls。
+- `rkyv`、`rsa`（updater 未启用）：Android 构建不触达相关代码路径。
+- `quick-xml` 0.37.5：仅来自 Windows 专用的 `tauri-winrt-notification`；0.38.4：非 Android 的 plist 路径；0.39.2：Linux `wayland-scanner`。三个版本均不在 Android 图中。
+
+**结论**：
+
+- 原 15 条 Windows 处置理由在 Android 目标上全部继续成立，无需修改表格。
+- 不新增专门的 Android `cargo audit` 步骤：`cargo audit` 扫描的是同一个 `Cargo.lock`，Android 步骤只会重复完全相同的锁文件范围 finding，不提供额外信息。
+- `build.yml` 与 `release.yml` 继续使用相同的 16 个 `--ignore` 标志（含 `RUSTSEC-2024-0436` / `paste`，该条已 stale / 仅为 INFO，但为一致性保留）。
+- Android 构建工作流只负责签名与产物校验；依赖审计仍由上述两个 CI 步骤覆盖，审计失败会阻断发布。

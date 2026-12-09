@@ -1,7 +1,7 @@
 
 # LANChat-Next
 
-> 一个跨平台的、无需注册的、支持文件传输的局域网聊天软件。独立二次开发发行版（版本 `0.2.0-beta.1`，应用标识 `com.lanchat.next`），基于 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留原始提交历史。
+> 一个跨平台的、无需注册的、支持文件传输的局域网聊天软件。独立二次开发发行版（版本 `0.2.0-beta.2`，应用标识 `com.lanchat.next`），基于 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留原始提交历史。
 >
 > ⚠️ 安全加固已完成（S0~S9，111 项测试通过），但**正式公开发布受 LICENSE 版权人确认阻断**，详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。仅建议在隔离网络验证。
 >

@@ -5,16 +5,16 @@
 
 局域网内的即时通信与文件传输工具。**无注册、无中心服务器**：同一网段的设备通过 UDP 广播自动发现彼此，直连收发消息与文件，数据只在设备之间流动。
 
-本仓库是独立的二次开发发行版 **LANChat-Next**（版本 `0.2.0-beta.1`，应用标识 `com.lanchat.next`），基于上游 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留其原始提交历史；**不向上游提交 PR**。
+本仓库是独立的二次开发发行版 **LANChat-Next**（版本 `0.2.0-beta.2`，应用标识 `com.lanchat.next`），基于上游 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留其原始提交历史；**不向上游提交 PR**。
 
 ## 下载与安装
 
-从 Pre-release（v0.2.0-beta.1）页面下载对应架构的 NSIS 安装包：
+从 Pre-release（v0.2.0-beta.2）页面下载对应架构的 NSIS 安装包：
 
 - 仓库：<https://github.com/zhihao2022/LANChat-Next>
-- Release：<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.1>
-- Windows x64：`LANChat-Next_0.2.0-beta.1_x64-setup.exe`
-- Windows ARM64：`LANChat-Next_0.2.0-beta.1_arm64-setup.exe`
+- Release：<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.2>
+- Windows x64：`LANChat-Next_0.2.0-beta.2_x64-setup.exe`
+- Windows ARM64：`LANChat-Next_0.2.0-beta.2_arm64-setup.exe`
 - 校验：下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe`，与 Release 页面的 `SHA256SUMS.txt` 比对。
 - 安装包**未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
 
