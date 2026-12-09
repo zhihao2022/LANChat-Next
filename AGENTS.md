@@ -13,7 +13,7 @@ LANChat 是一个局域网即时通信与文件传输应用，无注册、无中
 
 **安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
 
-> ⚠️ **当前状态：安全修复未完成。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 仍未修复。**不要在日常网络环境中运行本应用**，仅在隔离环境做构建与验证。详见 `docs/DEVELOPMENT_PLAN.md`。
+> ⚠️ **当前状态：0.2.0-beta.1 预发布候选。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`），但这是 beta 版本，**尚未完成两台真机 GUI 的完整文件传输验证**；仍建议在隔离环境验证，不要作为正式版对外分发。公开分发另受 LICENSE 版权人未确认阻断（见 `docs/LICENSE_STATUS.md`、`docs/PUBLISH_UNBLOCK.md`）。
 
 ## 2. 架构地图
 
@@ -55,13 +55,13 @@ cd src-tauri && cargo build --release --bin lanchat-web --features web --no-defa
 # Android
 cd src-tauri && cargo tauri android build --target aarch64
 
-# 质量门禁（当前全部为红，基线见 docs/DEVELOPMENT_PLAN.md §5 S0）
+# 质量门禁（截至 0.2.0-beta.1 全部为绿，2026-12-09 实测）
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --features desktop -- -D warnings
+cargo test --all-targets --features desktop
 ```
 
-> ⚠️ **门禁现状**：`fmt` 有 191 处 diff（10 文件）、`clippy` 19 条告警、`cargo test` **0 个用例**。改动过 fmt/clippy 前先跑一遍看基线，别把既有告警算成自己引入的。
+> ✅ **门禁现状（2026-12-09 实测）**：`fmt` 干净、`clippy --all-targets --features desktop -D warnings` 干净、`cargo test --all-targets --features desktop` **111 passed / 0 failed**。改动前先跑一遍确认基线，别把既有告警算成自己引入的。
 > debug 构建在本机会因 `cl` `D8050` 在 `libsqlite3-sys` 处失败，加 `CARGO_PROFILE_DEV_DEBUG=0` 可绕过。
 
 Windows 注意事项：
