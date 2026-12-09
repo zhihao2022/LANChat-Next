@@ -161,6 +161,12 @@ jobs:
           find artifacts -mindepth 2 -type f ! -name 'SHA256SUMS.txt' -print0 > /tmp/assets.list
           while IFS= read -r -d '' f; do
             base=$(basename "$f")
+            # 各平台的 lanchat-web.exe 同名但针对不同架构，加架构后缀避免冲突
+            if [ "$base" = "lanchat-web.exe" ]; then
+              platform=$(basename "$(dirname "$f")")
+              arch=${platform#lanchat-next-release-windows-}
+              base="lanchat-web-${arch}.exe"
+            fi
             if [ -e "release-assets/$base" ]; then
               # 架构无关文件（第三方声明）会出现在每个平台的产物里，保留一份即可
               if [ "$base" = "THIRD_PARTY_NOTICES.md" ]; then
