@@ -3953,3 +3953,285 @@ mod tests {
         assert_eq!(extract_session_cookie("lanchat_session_fake=abc"), "");
     }
 }
+
+/// S8 文件传输字节完整性回归：直接调用真实 `/api/upload` handler，
+/// 不依赖 Web 前端或第二台真机，验证收发两端 SHA-256 一致、字节逐字节相同。
+#[cfg(test)]
+mod transfer_integrity_tests {
+    use super::*;
+    use axum::extract::FromRequest;
+
+    const BOUNDARY: &str = "----LANChatTransferTestBoundary7f3a9c";
+
+    struct Field {
+        name: &'static str,
+        filename: Option<&'static str>,
+        value: Vec<u8>,
+    }
+
+    fn text(name: &'static str, value: &str) -> Field {
+        Field {
+            name,
+            filename: None,
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    fn file_field(name: &'static str, filename: &'static str, value: Vec<u8>) -> Field {
+        Field {
+            name,
+            filename: Some(filename),
+            value,
+        }
+    }
+
+    fn build_multipart(fields: &[Field]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for f in fields {
+            out.extend_from_slice(format!("--{}\r\n", BOUNDARY).as_bytes());
+            match f.filename {
+                Some(name) => out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+                        f.name, name
+                    )
+                    .as_bytes(),
+                ),
+                None => out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{}\"\r\n\r\n", f.name)
+                        .as_bytes(),
+                ),
+            }
+            out.extend_from_slice(&f.value);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("--{}--\r\n", BOUNDARY).as_bytes());
+        out
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lanchat_transfer_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("创建测试目录失败");
+        dir
+    }
+
+    /// 确定性伪随机字节，避免全 0 / 重复文本的平凡通过。
+    fn sample_bytes(len: usize) -> Vec<u8> {
+        let mut seed = 0x1234_5678u32;
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// 构造最小 AppState：内存 DB + 已信任的对端 DID + 临时下载目录。
+    async fn new_test_state(dir: &std::path::Path) -> (Arc<AppState>, String) {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("打开内存数据库失败");
+        // 只建 handler 触及的表；trust::observe 会自建 peer_identity。
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id TEXT, receiver_id TEXT, content TEXT, msg_type TEXT,
+                timestamp INTEGER, file_path TEXT, file_status TEXT,
+                file_size INTEGER, status TEXT DEFAULT 'sent', sender_msg_id TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::update_download_path(&pool, dir.to_string_lossy().to_string())
+            .await
+            .expect("设置下载目录失败");
+
+        let identity = Identity::generate_ephemeral();
+        let did = identity.device_id();
+        crate::trust::observe(&pool, &did, identity.spki_sha256(), Some("测试对端"), 1000).await;
+        let trusted = crate::trust::get(&pool, &did)
+            .await
+            .unwrap()
+            .expect("信任记录应已写入");
+        assert!(trusted.trust_state.allows_connection());
+
+        let pm = PeerManager::new();
+        pm.add_or_update(
+            did.clone(),
+            "测试对端".to_string(),
+            "192.168.1.20:7777".to_string(),
+        );
+
+        let (tx, _rx) = broadcast::channel(64);
+        let state = AppState {
+            pool: pool.clone(),
+            peer_manager: Arc::new(pm),
+            media_token: String::new(),
+            ws_broadcast: tx,
+            session_token: "test-session-token".to_string(),
+            lan_web_enabled: false,
+            ws_nonces: Arc::new(ReplayCache::new()),
+            identity: Arc::new(identity),
+            peer_mode: true,
+            #[cfg(feature = "desktop")]
+            app_handle: None,
+        };
+        (Arc::new(state), did)
+    }
+
+    async fn call_upload(state: Arc<AppState>, did: &str, fields: &[Field]) -> Response {
+        let bytes = build_multipart(fields);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::tls_proxy::PEER_DID_HEADER,
+            HeaderValue::from_str(did).unwrap(),
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/upload")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={}", BOUNDARY),
+            )
+            .body(Body::from(bytes))
+            .unwrap();
+        let multipart = Multipart::from_request(req, &())
+            .await
+            .expect("构造 multipart 失败");
+        upload_file_http(State(state), headers, multipart)
+            .await
+            .into_response()
+    }
+
+    #[tokio::test]
+    async fn multipart_roundtrip_preserves_chunk_bytes() {
+        let source = sample_bytes(64 * 1024);
+        let fields = vec![
+            text("file_name", "rt.bin"),
+            text("file_size", &source.len().to_string()),
+            text("chunk_index", "0"),
+            text("chunk_total", "1"),
+            text("sha256", &crate::file_integrity::sha256_hex(&source)),
+            file_field("chunk", "chunk.bin", source.clone()),
+        ];
+        let bytes = build_multipart(&fields);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/upload")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={}", BOUNDARY),
+            )
+            .body(Body::from(bytes))
+            .unwrap();
+        let mut multipart = Multipart::from_request(req, &()).await.unwrap();
+        let mut got: Vec<u8> = Vec::new();
+        while let Some(mut field) = multipart.next_field().await.unwrap() {
+            if field.name() == Some("chunk") {
+                while let Ok(Some(chunk)) = field.chunk().await {
+                    got.extend_from_slice(&chunk);
+                }
+            }
+        }
+        assert_eq!(got, source, "multipart 往返应逐字节保持");
+    }
+
+    #[tokio::test]
+    async fn upload_single_chunk_preserves_bytes_and_sha256() {
+        let dir = temp_dir();
+        let (state, did) = new_test_state(&dir).await;
+        let source = sample_bytes(64 * 1024);
+        let expected = crate::file_integrity::sha256_hex(&source);
+
+        let fields = vec![
+            text("peer_id", "spoofed-peer-id"), // 必须被可信 DID 覆盖
+            text("file_name", "single.bin"),
+            text("file_size", &source.len().to_string()),
+            text("chunk_index", "0"),
+            text("chunk_total", "1"),
+            text("sender_msg_id", "msg-single"),
+            text("sha256", &expected),
+            file_field("chunk", "chunk.bin", source.clone()),
+        ];
+        let resp = call_upload(state, &did, &fields).await;
+        assert_eq!(resp.status(), StatusCode::OK, "单块上传应成功");
+
+        let received = tokio::fs::read(dir.join("single.bin"))
+            .await
+            .expect("读取接收文件失败");
+        assert_eq!(received.len(), source.len(), "接收长度不一致");
+        assert_eq!(received, source, "接收字节与发送不一致");
+        assert_eq!(crate::file_integrity::sha256_hex(&received), expected);
+    }
+
+    #[tokio::test]
+    async fn upload_multiple_chunks_preserve_bytes_and_sha256() {
+        let dir = temp_dir();
+        let (state, did) = new_test_state(&dir).await;
+        let source = sample_bytes(200_000);
+        let expected = crate::file_integrity::sha256_hex(&source);
+        let chunk_size = 45_000;
+        let chunks: Vec<Vec<u8>> = source.chunks(chunk_size).map(|c| c.to_vec()).collect();
+        let total = chunks.len();
+        assert!(total > 1, "测试应产生多个分块");
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let fields = vec![
+                text("file_name", "multi.bin"),
+                text("file_size", &source.len().to_string()),
+                text("chunk_index", &i.to_string()),
+                text("chunk_total", &total.to_string()),
+                text("sender_msg_id", "msg-multi"),
+                text("sha256", &expected),
+                file_field("chunk", "chunk.bin", chunk.clone()),
+            ];
+            let resp = call_upload(state.clone(), &did, &fields).await;
+            assert_eq!(resp.status(), StatusCode::OK, "第 {} 块上传应成功", i);
+        }
+
+        let received = tokio::fs::read(dir.join("multi.bin"))
+            .await
+            .expect("读取接收文件失败");
+        assert_eq!(received.len(), source.len(), "多块重组长度不一致");
+        assert_eq!(received, source, "多块重组后字节不一致");
+        assert_eq!(crate::file_integrity::sha256_hex(&received), expected);
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_sha256_mismatch_and_removes_temp_file() {
+        let dir = temp_dir();
+        let (state, did) = new_test_state(&dir).await;
+        let source = sample_bytes(1024);
+        let wrong_sha = "00".repeat(32);
+
+        let fields = vec![
+            text("file_name", "mismatch.bin"),
+            text("file_size", &source.len().to_string()),
+            text("chunk_index", "0"),
+            text("chunk_total", "1"),
+            text("sender_msg_id", "msg-mismatch"),
+            text("sha256", &wrong_sha),
+            file_field("chunk", "chunk.bin", source),
+        ];
+        let resp = call_upload(state, &did, &fields).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "SHA-256 不符必须被拒绝"
+        );
+        assert!(
+            !dir.join("mismatch.bin.downloading").exists(),
+            "校验失败后临时文件应被删除"
+        );
+        assert!(
+            !dir.join("mismatch.bin").exists(),
+            "校验失败后不得产出最终文件"
+        );
+    }
+}

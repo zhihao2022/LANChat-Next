@@ -26,7 +26,15 @@ pub fn verify_sha256(data: &[u8], expected_hex: &str) -> bool {
 }
 
 /// 流式校验文件摘要，避免把整块临时文件读进内存（1 GiB 传输 RSS 有界）。
+///
+/// 注意：此处已对文件字节完成 SHA-256，`finalize()` 得到的是 32 字节原始摘要，
+/// 必须直接与期望 hex 比对；不能再调用 `verify_sha256`（那会把传入字节再哈希一次，
+/// 变成 SHA256(SHA256(file))，导致所有合法文件都被判为不符）。
 pub async fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<bool, String> {
+    let expected = expected_hex.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("打开文件失败: {}", e))?;
@@ -42,7 +50,11 @@ pub async fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<bool,
         }
         hasher.update(&buf[..n]);
     }
-    Ok(verify_sha256(&hasher.finalize(), expected_hex))
+    // hasher.finalize() 已经是文件字节的 SHA-256 摘要（32 字节），
+    // 直接 hex 编码即可；绝不能再调用 sha256_hex/verify_sha256 二次哈希。
+    let digest = hasher.finalize();
+    let actual = data_encoding::HEXLOWER.encode(&digest);
+    Ok(actual.eq_ignore_ascii_case(expected))
 }
 
 /// 启动期清理目录中的 `*.downloading` 残留（上次异常退出留下的半成品）。
@@ -114,5 +126,38 @@ mod tests {
     fn sha256_hex_matches_known_vector() {
         assert_eq!(sha256_hex(b"hello"), HELLO_SHA256);
         assert_eq!(sha256_hex(b""), EMPTY_SHA256);
+    }
+
+    fn temp_payload(data: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lanchat_sha_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload.bin");
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn verify_sha256_file_accepts_correct_digest() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 31 % 256) as u8).collect();
+        let path = temp_payload(&data);
+        let digest = sha256_hex(&data);
+        assert!(verify_sha256_file(&path, &digest).await.unwrap());
+        assert!(verify_sha256_file(&path, &digest.to_ascii_uppercase())
+            .await
+            .unwrap());
+        assert!(!verify_sha256_file(&path, &"00".repeat(32)).await.unwrap());
+        assert!(!verify_sha256_file(&path, "not-hex").await.unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 回归：防止把已 finalize 的 32 字节摘要再哈希一次（旧实现实际比较的是
+    /// SHA256(SHA256(file))，导致所有合法文件都被误判为不符）。
+    #[tokio::test]
+    async fn verify_sha256_file_is_not_double_hashed() {
+        let path = temp_payload(b"hello");
+        let double = sha256_hex(&sha2::Sha256::digest(b"hello"));
+        assert!(!verify_sha256_file(&path, &double).await.unwrap());
+        assert!(verify_sha256_file(&path, HELLO_SHA256).await.unwrap());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
