@@ -13,6 +13,13 @@
 #   ANDROID_KEY_ALIAS     key 别名（可选，默认 lanchat）
 # 签名密钥只存在于 GitHub Secrets 中，绝不入库、不进日志；生成方式见
 # .github/workflows/generate-android-key.yml（一次性，生成后应删除该工作流）。
+#
+# ⚠️ PKCS12 行为：生成的 keystore 为 PKCS12（magic bytes 30 82），Java keytool
+#    对 PKCS12 不支持独立 key 口令——它会静默忽略 -keypass 并直接用 store 口令
+#    作为 key 口令。因此 job 级 LANCHAT_KEYPASS 映射 ANDROID_STOREPASS（而非
+#    ANDROID_KEYPASS），让 apksigner 的 --key-pass 用 store 口令，避免
+#    "Given final block not properly padded" 签名失败。ANDROID_KEYPASS secret 保留
+#    仅作兼容占位，不再使用。
 
 name: Android Build
 
@@ -51,7 +58,7 @@ jobs:
     env:
       ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
       LANCHAT_STOREPASS: ${{ secrets.ANDROID_STOREPASS }}
-      LANCHAT_KEYPASS: ${{ secrets.ANDROID_KEYPASS }}
+      LANCHAT_KEYPASS: ${{ secrets.ANDROID_STOREPASS }} # PKCS12 store/key 同口令：keytool 忽略 -keypass，apksigner --key-pass 用 storepass（否则 "final block not properly padded"）
       LANCHAT_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'lanchat' }}
       # ubuntu-latest 已预装 Android SDK 且 license 已接受；直接用它，不再走 setup-android。
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -198,4 +205,7 @@ jobs:
 #    SDK（/usr/local/lib/android/sdk，license 已接受），由 job 级 env 提供
 #    ANDROID_HOME / ANDROID_SDK_ROOT，aapt / apksigner 仍走
 #    $ANDROID_HOME/build-tools/34.0.0/，路径保持一致。
+# 7. 签名 keystore 是 PKCS12（magic 30 82）：keytool 忽略 -keypass，store 与 key
+#    口令相同。故 LANCHAT_KEYPASS 取 ANDROID_STOREPASS 而非 ANDROID_KEYPASS，
+#    apksigner --key-pass 用 store 口令，避免 "final block not properly padded"。
 # ---------------------------------------------------------------------------
