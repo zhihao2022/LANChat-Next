@@ -143,3 +143,14 @@
 - **NSIS 安装包修复（commit 0ce115f）**：跳过 WebView2 下载（32 位 NSIS 在 WOW64 下读取空的原生 HKLM 注册表导致误判）；新增 `NSIS_HOOK_PREINSTALL` 覆盖安装加固。工作区的安装 / 启动 / 覆盖安装 / 卸载均已验证通过。
 - **Release workflow run 48262860063 全绿**：Pre-release 已发布至 https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.1，资产包含两个 NSIS 安装包（`LANChat-Next_0.2.0-beta.1_x64-setup.exe`、`LANChat-Next_0.2.0-beta.1_arm64-setup.exe`）、`lanchat-web-x64.exe` / `lanchat-web-arm64.exe`、`SHA256SUMS.txt`、`THIRD_PARTY_NOTICES.md`。
 - **遗留限制**：真实 `AppData\Local\LANChat-Next` 安装路径在 harness 内无法验证（沙箱 / 环境限制），需用户在本机运行提供的 PowerShell 自行核对；安装包未签名；Web 模式文件发送禁用；15 条传递性审计 advisory 已在 `docs/AUDIT_EXCEPTIONS.md` 记录；Android / Linux / MSI 不属于发布门槛。
+
+### 2026-12-09/10 Android 签名 APK 构建成功（HISTORY）
+
+- **背景**：0.2.0-beta.2 的 Android ARM64 签名 APK 已由 GitHub Actions 成功构建；版本在源码 / 配置中全仓一致为 `0.2.0-beta.2`。
+- **包名统一 + 升版（commit `7df7f46`）**：Android 标识 `com.lanchat.app` → `com.lanchat.next`（namespace / applicationId / Kotlin 包路径、广播 action、JNI 导出、content URI、数据目录），版本 `0.2.0-beta.1` → `0.2.0-beta.2`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 等同步）；新增 `network_security_config.xml`，仅放行 loopback 明文，LAN 明文禁用。Android 与 Windows 使用同一套 v2 安全协议（签名 UDP v2 心跳、Ed25519 身份、TOFU、mTLS + SPKI pinning、WS 认证、文件传输 DID 授权），无明文 legacy 回退。
+- **一次性签名密钥生成工作流（commit `ced0d93`）**：修正 one-off 签名密钥生成 workflow（移除无效权限、改用临时产物），生成的发布密钥 / 口令仅存入 GitHub Actions Secrets，不入库。
+- **SDK 修复（commit `ed405c6`）**：改用预装 Android SDK，移除已退役的 `sdkmanager tools` 依赖。
+- **PKCS12 keypass 修复（commit `63cdfae`）**：PKCS12 密钥库改用 `storepass` 作为 keypassword，修复签名失败。
+- **CI 构建成功**：GitHub Actions run `48360588628`（workflow `android.yml`，commit `63cdfae`）产出 artifact `lanchat-next-release-android`，含 `LANChat-Next_0.2.0-beta.2_arm64.apk`、`SHA256SUMS.txt`、`APKSIGNER_VERIFY.txt`。用官方 `apksigner verify --verbose --print-certs` 与 `aapt dump badging` 验证通过：package `com.lanchat.next`、versionName `0.2.0-beta.2`、native-code `arm64-v8a`，签名证书为项目发布密钥（私钥仅存 GitHub Actions Secrets）。
+- **待验证（用户）**：Android ↔ Windows 真机互通（OnePlus 13T ↔ Windows）尚未由 Agent 验证；发布时标记为 pending / 未确认，由维护者自行完成真机验证。
+- **发布状态**：tag `v0.2.0-beta.2` 将在本提交之后创建；本次未打 tag、未运行 release workflow、未改源码与工作流。

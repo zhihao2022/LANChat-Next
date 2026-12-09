@@ -9,16 +9,21 @@
 
 ## 下载与安装
 
-从 Pre-release（v0.2.0-beta.2）页面下载对应架构的 NSIS 安装包：
+从 Pre-release（v0.2.0-beta.2）页面下载对应架构的安装包：
 
 - 仓库：<https://github.com/zhihao2022/LANChat-Next>
 - Release：<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.2>
 - Windows x64：`LANChat-Next_0.2.0-beta.2_x64-setup.exe`
 - Windows ARM64：`LANChat-Next_0.2.0-beta.2_arm64-setup.exe`
+- Android ARM64 (arm64-v8a): `LANChat-Next_0.2.0-beta.2_arm64.apk`
 - 校验：下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe`，与 Release 页面的 `SHA256SUMS.txt` 比对。
 - 安装包**未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
 
+> **Android APK 说明**：APK 已由项目发布密钥签名，私钥仅存于 GitHub Actions Secrets，不随仓库分发；CI 已用官方 `apksigner verify --verbose --print-certs` 与 `aapt dump badging` 验证通过（包名 `com.lanchat.next`、versionName `0.2.0-beta.2`、native-code `arm64-v8a`）。下载后用 Release 页面的 `SHA256SUMS.txt` 校验，再用 `adb install LANChat-Next_0.2.0-beta.2_arm64.apk` 安装，或复制到手机后点击安装。Android 与 Windows 使用同一套 v2 安全协议（签名 UDP v2 心跳、Ed25519 身份、TOFU、mTLS + SPKI pinning、WS 认证、文件传输 DID 授权），**无明文 legacy 回退**；网络安全配置仅放行 loopback 明文，LAN 明文流量已禁用。
+>
 > 这是 beta 预发布版本，**不要从第三方渠道下载本项目的安装包**，只从上面的官方 Release 页面获取。尚未完成两台真机 GUI 的完整文件传输验证，建议在隔离网络验证后再日常使用（[docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md)）。
+>
+> - **已知限制**：Android ↔ Windows 真机互通（OnePlus 13T ↔ Windows）尚待维护者验证，发布时尚未确认；Agent 未做真机验证，需用户自行完成。
 >
 > LICENSE 版权人仍未确认，`LICENSE` 文件尚未落盘（见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)）；发布步骤与授权证据见 [docs/PUBLISH_UNBLOCK.md](docs/PUBLISH_UNBLOCK.md) 与 [docs/LICENSE_EVIDENCE.md](docs/LICENSE_EVIDENCE.md)。
 
