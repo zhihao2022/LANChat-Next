@@ -1,7 +1,7 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-09（LANChat-Next 0.2.0-beta.1 品牌统一 + 双实例端到端验证 + CI 精简；公开发布仍被 LICENSE 阻断）。
+> 最后更新：2026-12-09（MIT 授权证据归档 + 第三方声明进入发布包 + CI 门槛复核；S8 SHA 双重哈希修复与文件字节隔离测试；公开发布仍被 LICENSE 版权人确认阻断）。
 
 ## 当前阶段
 
@@ -9,6 +9,9 @@
 
 ### 2026-12-09 本会话进展（HISTORY）
 
+- **【本轮·许可证证据】** 新建 `docs/LICENSE_EVIDENCE.md`：记录上游 MIT 授权的可复现证据（merge-base 基线提交 `95a645c90823c20d64e68044dc441ee3a7a9705d`，作者 `夜未央，天将亮 <67049883+cap153@users.noreply.github.com>`，2026-09-11；该提交 `README.md` / `README_CN.md` 的 License 段逐字为 `MIT License`；当前 `README_CN.md:317-319` 仍保留）。预备了完整 MIT 正文草稿（唯一占位行为版权人/年份）与上游致谢文本。**不认定、不编造版权行**：根目录 `LICENSE` 仍待项目所有者确认 `Copyright (c) <年份> <版权人>` 后方可落盘；依据用户指示，GitHub `license=null` 不作为「无授权」的唯一判据。
+- **【本轮·第三方声明进入发布包】** 新建根目录 `THIRD_PARTY_NOTICES.md`（上游来源与致谢、5 个 MPL-2.0 包及许可链接、`r-efi` 三选一按 MIT/Apache、无强制 GPL/AGPL、`vscode.css` 配色参考说明、依赖清单生成命令）。`src-tauri/tauri.conf.json` 增 `bundle.resources: ["../THIRD_PARTY_NOTICES.md"]`；`.github/workflows/build.yml` 与 `release.yml` 的 Stage artifacts 增 `Copy-Item THIRD_PARTY_NOTICES.md`，release 摊平步骤对架构无关文件跳过重名冲突。已重建 ARM64 NSIS：产物 3,030,680 B，SHA-256 `73914351ccbe6c61e0348a6abf843b6bcfcea60443a861963aee1430607f1250`；`installer.nsi:399` 确认 `_up_\THIRD_PARTY_NOTICES.md`（3,341 B）随包安装、`lanchat-web.exe` 4,534,272 B（SHA-256 `739933e67bf2a9d0a45e53a5892da3537d0841f4f72099b27da23a919849ebac`）。
+- **【本轮·CI 门槛复核】** `build.yml` / `release.yml` 均以 `windows-x64`(x86_64-pc-windows-msvc) + `windows-arm64`(aarch64-pc-windows-msvc) 双架构 NSIS 构建；`release.yml` 依赖链 `audit → build(needs: audit) → release(needs: build)`，依赖审计失败即跳过构建与发布，满足「审计失败不继续发布」。
 - **【本轮关键修复】S8 文件 SHA-256 双重哈希缺陷（真实生产 bug）**：`src-tauri/src/file_integrity.rs::verify_sha256_file` 原实现把 `hasher.finalize()`（已是文件字节的 32 字节摘要）交给 `verify_sha256`，后者又哈希一次，实际比较的是 `SHA256(SHA256(file))`；结果凡是客户端声明 `sha256` 的上传一律返回 409 `sha256_mismatch` 并删除已收临时文件——**所有声明摘要的合法文件传输 100% 失败**。修复：直接 `data_encoding::HEXLOWER.encode(&hasher.finalize())` 与期望 hex 比对（保留大小写不敏感与非法 hex 拒绝）。新增回归 `verify_sha256_file_accepts_correct_digest` 与 `verify_sha256_file_is_not_double_hashed`（显式断言双重哈希值必须被拒），后者可防止此 bug 再次引入。
 - **【本轮新增】Rust 后端隔离文件字节传输验证（不依赖 Web 前端/第二台真机）**：`src-tauri/src/web_server.rs` 新增 `#[cfg(test)] mod transfer_integrity_tests`，手工构造 multipart 请求（HeaderMap 注入可信 DID）直接调用真实 `upload_file_http`，覆盖单块、多块（200000 字节按 45000 分 5 块）上传的逐字节一致与 SHA-256 一致，以及错误 sha 返回 409 且清理临时文件；另加 `multipart_roundtrip_preserves_chunk_bytes` 排除构造侧假阳性。修复双重哈希前 2 失败 1 通过，修复后全部通过。
 - **质量门禁（本轮改动后重跑）**：`cargo fmt --check` 干净；`cargo clippy --all-targets --features desktop -- -D warnings` 干净；`cargo test --no-default-features --features web` **117 passed / 0 failed**（含上述 6 项新测试）。⚠️ `--features desktop` 的 lib 测试二进制在本机启动即 `0xc0000139 STATUS_ENTRYPOINT_NOT_FOUND`（连改动前已存在的测试也如此，属本机环境 DLL 问题，非代码回归）；同一批 lib 测试在 `--no-default-features --features web` 下全部通过。此差异须在具备完整桌面运行时的 CI/真机上复核。

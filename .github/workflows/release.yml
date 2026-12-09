@@ -115,6 +115,7 @@ jobs:
           $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
           Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
           Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-web.exe" -Destination dist -Force
+          Copy-Item -Path "THIRD_PARTY_NOTICES.md" -Destination dist -Force
           Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
           }
@@ -161,6 +162,10 @@ jobs:
           while IFS= read -r -d '' f; do
             base=$(basename "$f")
             if [ -e "release-assets/$base" ]; then
+              # 架构无关文件（第三方声明）会出现在每个平台的产物里，保留一份即可
+              if [ "$base" = "THIRD_PARTY_NOTICES.md" ]; then
+                continue
+              fi
               echo "ERROR: duplicate basename across platforms: $base" >&2
               exit 1
             fi
