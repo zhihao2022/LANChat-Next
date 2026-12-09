@@ -5,6 +5,14 @@
 
 ---
 
+## 0. 版权署名
+
+- **上游代码**：版权归上游作者 **cap153** 及其他贡献者所有；上游 `README.md` / `README_CN.md` 的 License 段声明 `MIT License`。上游树与提交历史中不含可引用的 `Copyright (c) <年份> <版权人>` 原文，故此处不代为填写（核实记录见 `docs/LICENSE_EVIDENCE.md` §5）。
+- **本项目新增代码**（安全加固、LANChat-Next 品牌、CI/发布工程等，2026 年）：署名 **LANChat-Next contributors**。该署名只覆盖二次开发新增部分，不代替、不覆盖上游版权行。
+- 上游原始提交历史、作者署名与 README 中的 MIT 授权声明全部保留（见 `README.md`「来源与致谢」）。
+
+---
+
 ## 1. 上游项目
 
 - 项目：**LANChat-Next**，基于 **cap153 / LANChat** 二次开发。

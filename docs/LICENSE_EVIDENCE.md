@@ -93,7 +93,29 @@ SOFTWARE.
 
 ---
 
-## 5. 解除发布阻断的人工步骤（版权人确认后）
+## 5. 上游版权声明复核（2026-12-09，按项目所有者指示执行）
+
+按所有者要求，自行复核了上游 Git 历史、源码版权声明与可获取的公开信息；**未发现任何可据以填写版权行的上游原文**：
+
+| 检查 | 结果 |
+|---|---|
+| `git log --all --reverse`（上游起点 `cb46007`, 2026-02-15） | 提交者 `captain <cap15369@gmail.com>`（另有拼写 `caprain`）；2026-09-11 起出现 `夜未央，天将亮 <67049883+cap153@users.noreply.github.com>`；均属提交元数据，不是版权声明 |
+| `git log --all -p` 检索 `Copyright (c)` / `©` / `SPDX-License-Identifier` / `Licensed under` | 仅命中本项目新建的 `LICENSE_STATUS.md`、`LICENSE_EVIDENCE.md`、`PROGRESS.md` 与一条历史问题记录；**上游代码无版权头** |
+| 基线提交 `95a645c` 全树 `git grep -i copyright` | 仅 2 条第三方生成脚本头：`src-tauri/gen/android/gradlew` 与 `gradlew.bat` 的 `# Copyright 2015 the original author or authors.`（Apache-2.0，Gradle 生成文件，与项目代码无关） |
+| 上游 README / README_CN | License 段仅裸文本 `MIT License`，无版权人、无年份、无正文 |
+| `.github/SPONSOR.md` | 只有「作者」「感谢名单」，无真实姓名/版权主体 |
+| 作者公开信息 | 本机网络出口无凭据（`schannel SEC_E_NO_CREDENTIALS` / SSRF 拦截），无法访问 GitHub API 与 raw 文件；且提交者昵称、GitHub 用户名即便可见也**不是版权声明**，不得据此填行 |
+
+**结论：**
+
+- **上游版权人/年份仍无法确认**，维持 `docs/LICENSE_STATUS.md` §8 的待确认项；根目录 `LICENSE` 保持缺失，**暂缓公开发布**。
+- 依所有者授权，**本项目新增代码单独署名 `LANChat-Next contributors`**（写入 `THIRD_PARTY_NOTICES.md`，年份 2026 为新增代码的客观年份）；该署名只覆盖二次开发新增部分，**不代替、不覆盖上游版权行**。
+- 上游 `cap153` 及其他贡献者的署名、原始提交历史与 README 中的 MIT 授权声明全部保留，见 `README.md:87-92` 与 `THIRD_PARTY_NOTICES.md` §1。
+- 本项待确认**不阻塞**本地安装修复、功能测试与构建工作。
+
+---
+
+## 6. 解除发布阻断的人工步骤（版权人确认后）
 
 1. 用 §3 草稿生成根目录 `LICENSE`，删去占位与警告。
 2. `src-tauri/Cargo.toml` 补 §3 清单中的三个字段。

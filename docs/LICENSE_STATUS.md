@@ -1,5 +1,7 @@
 # LANChat 许可证现状核查报告
 
+> 2026-12-09 增补（不改动下方 2026-12-07 原始核查记录）：按项目所有者指示复核了上游全历史、源码版权头与可获取的公开信息，**未发现上游版权人/年份的可引用原文**（详见 `docs/LICENSE_EVIDENCE.md` §5）。新增代码按所有者授权单独署名 `LANChat-Next contributors`（写入 `THIRD_PARTY_NOTICES.md` §0），**上游版权行仍为待确认事项，公开发布继续暂缓**。该结论不阻塞本地安装修复、功能测试与构建。
+
 > 核查日期：2026-12-07
 > 核查对象：本仓库（下游 fork，远程 `origin` = `https://github.com/cap153/LANChat.git`）与上游 `cap153/LANChat`
 > 核查方法：本地文件读取 + `git` 历史 + GitHub REST API + `raw.githubusercontent.com` 直取 + `cargo metadata`
