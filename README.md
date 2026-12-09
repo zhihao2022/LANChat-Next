@@ -9,15 +9,18 @@
 
 ## 下载与安装
 
-当前版本为预发布（beta），正式 Release 地址待 LICENSE 版权人确认后公布。在此之前，**不要从第三方渠道下载本项目的安装包**。
+从 Pre-release（v0.2.0-beta.1）页面下载对应架构的 NSIS 安装包：
 
-- Windows x64 / ARM64：NSIS 安装包（`.exe`）
+- 仓库：<https://github.com/zhihao2022/LANChat-Next>
+- Release：<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.1>
+- Windows x64：`LANChat-Next_0.2.0-beta.1_x64-setup.exe`
+- Windows ARM64：`LANChat-Next_0.2.0-beta.1_arm64-setup.exe`
 - 校验：下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe`，与 Release 页面的 `SHA256SUMS.txt` 比对。
 - 安装包**未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
 
-> 正式发布前需完成：确认版权人与补 `LICENSE`、首次 CI 产出双架构安装包、真机验证清单（[docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md)）。
+> 这是 beta 预发布版本，**不要从第三方渠道下载本项目的安装包**，只从上面的官方 Release 页面获取。尚未完成两台真机 GUI 的完整文件传输验证，建议在隔离网络验证后再日常使用（[docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md)）。
 >
-> **仓库所有者可直接执行的发布步骤见 [docs/PUBLISH_UNBLOCK.md](docs/PUBLISH_UNBLOCK.md)**（含整段可复制的 PowerShell 命令：建仓 / 改 remote / push / 触发 CI / 打 tag 发布）。Agent 因授权证据不足未代执行这些操作。
+> LICENSE 版权人仍未确认，`LICENSE` 文件尚未落盘（见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)）；发布步骤与授权证据见 [docs/PUBLISH_UNBLOCK.md](docs/PUBLISH_UNBLOCK.md) 与 [docs/LICENSE_EVIDENCE.md](docs/LICENSE_EVIDENCE.md)。
 
 ## 特性
 

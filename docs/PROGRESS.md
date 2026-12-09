@@ -134,3 +134,11 @@
 - 2026-12-08：更新至 S7 完成（3bd4918），记录测试 96 passed / fmt+clippy 干净（双配置）、S8 恢复点与 web 模式 mTLS 限制。
 - 2026-12-08：更新至 S8 完成（710b248），记录测试 110 passed / fmt+clippy 干净（双配置）、S9 恢复点。
 - 2026-12-08：更新至 S9 收尾完成（6db3512），记录测试 111 passed / fmt+clippy 干净（双配置）、CI 三平台矩阵 + SBOM + SHA-256、Android 工作流、登录口令入口修复；本地版本可用，公开分发待人工事项。
+
+### 2026-12-09 最终发布（HISTORY）
+
+- **仓库与远端**：创建公开仓库 https://github.com/zhihao2022/LANChat-Next；本地 `origin` 指向该仓库；`upstream` 指向 `cap153/LANChat` 且已禁用 push，未向上游提交任何 PR。
+- **CI Build run 48258819853 全绿**：`audit` + `windows-x64` + `windows-arm64` 三个 job 全部通过。审计忽略项记录在 `docs/AUDIT_EXCEPTIONS.md`（15 条传递性 advisory，不在应用攻击面内）；构建告警允许（identifier 以 `.app` 结尾、bin/lib 同名 pdb 冲突）。
+- **NSIS 安装包修复（commit 0ce115f）**：跳过 WebView2 下载（32 位 NSIS 在 WOW64 下读取空的原生 HKLM 注册表导致误判）；新增 `NSIS_HOOK_PREINSTALL` 覆盖安装加固。工作区的安装 / 启动 / 覆盖安装 / 卸载均已验证通过。
+- **Release workflow run 48262860063 全绿**：Pre-release 已发布至 https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.1，资产包含两个 NSIS 安装包（`LANChat-Next_0.2.0-beta.1_x64-setup.exe`、`LANChat-Next_0.2.0-beta.1_arm64-setup.exe`）、`lanchat-web-x64.exe` / `lanchat-web-arm64.exe`、`SHA256SUMS.txt`、`THIRD_PARTY_NOTICES.md`。
+- **遗留限制**：真实 `AppData\Local\LANChat-Next` 安装路径在 harness 内无法验证（沙箱 / 环境限制），需用户在本机运行提供的 PowerShell 自行核对；安装包未签名；Web 模式文件发送禁用；15 条传递性审计 advisory 已在 `docs/AUDIT_EXCEPTIONS.md` 记录；Android / Linux / MSI 不属于发布门槛。
