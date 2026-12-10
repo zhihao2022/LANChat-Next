@@ -84,6 +84,61 @@ debug keystore 签名一个 x86_64 测试 APK（**绝不使用 release 签名 se
 - **SAF / Share Intent**：文件选择器与系统分享走真实存储权限，模拟器不能替代；
 - 因此本节原有的真机安装、SAF/Share Intent 收发条目仍为发布前必做项。
 
+### 4.2 一加 13T 真机操作（可复制的 PowerShell 命令）
+
+维护者本机没有连接手机，以下步骤须在有手机的机器上运行。把下面整段复制到
+PowerShell（管理员非必需），按顺序执行；`adb` 若不在 PATH，先把
+`<Android SDK>\platform-tools` 加入 PATH 或改用全路径。
+
+```powershell
+# 0) 环境确认（若提示 adb 不存在，先装 platform-tools 并加入 PATH）
+adb version
+adb devices -l          # 应看到设备 serial；若显示 unauthorized，在手机上允许 USB 调试授权
+
+# 1) 复现旧版闪退并抓 Logcat（beta.2 已装在手机上时做，用于对照根因）
+adb logcat -c
+adb shell am force-stop com.lanchat.next
+adb shell monkey -p com.lanchat.next -c android.intent.category.LAUNCHER 1
+Start-Sleep -Seconds 8
+adb logcat -d -v threadtime | Select-String -Pattern 'lanchat|AndroidRuntime|FATAL|panic|PANIC|SIGSEGV|SIGABRT|F DEBUG' | Select-Object -Last 120
+
+# 2) 覆盖安装 beta.3（保留应用数据：-r 不卸载、不清数据；应用标识不变，可覆盖）
+adb install -r LANChat-Next_0.2.0-beta.3_arm64.apk
+
+# 3) 启动 + 进程存活 + 界面状态
+adb logcat -c
+adb shell am force-stop com.lanchat.next
+adb shell monkey -p com.lanchat.next -c android.intent.category.LAUNCHER 1
+Start-Sleep -Seconds 12
+adb shell pidof com.lanchat.next            # 有 PID 即进程存活；空输出即闪退
+adb shell uiautomator dump /sdcard/lanchat-ui.xml > $null
+adb pull /sdcard/lanchat-ui.xml .\lanchat-ui.xml
+Select-String -Path .\lanchat-ui.xml -Pattern 'com.lanchat.next|WebView|Settings|设置' | Select-Object -First 20
+
+# 4) 退出重启（验证第二次启动也存活）
+adb shell am force-stop com.lanchat.next
+Start-Sleep -Seconds 2
+adb shell monkey -p com.lanchat.next -c android.intent.category.LAUNCHER 1
+Start-Sleep -Seconds 10
+adb shell pidof com.lanchat.next
+
+# 5) 致命日志扫描（无任何输出才算通过）
+adb logcat -d -v threadtime | Select-String -Pattern 'FATAL EXCEPTION|AndroidRuntime|java\.lang\.|kotlin\.|UnsatisfiedLinkError|panicked at|Rust panic|PANIC|F DEBUG|signal 11|SIGSEGV|SIGABRT|libc: Fatal signal|abort\(\)'
+
+# 6) 失败时保存现场（发回给维护者分析）
+adb logcat -d -v threadtime > .\lanchat-logcat.txt
+adb shell screencap -p /sdcard/lanchat-fail.png > $null
+adb pull /sdcard/lanchat-fail.png .\lanchat-fail.png
+
+# 7) 无线调试（可选，手机与电脑同一局域网时）
+# adb tcpip 5555                 # 需先用 USB 连接一次
+# adb connect 192.168.1.XXX:5555 # XXX 换成手机 IP
+```
+
+判定：第 3/4 步 `pidof` 均有 PID、第 5 步无致命模式输出、界面 dump 含本应用
+包名与 WebView/设置文字，即视为真机启动闪退已修复。再见 `docs/RELEASE_VERIFICATION.md`
+§4.1 中模拟器不能覆盖的 ARM64/ColorOS/LAN 真机项，仍需人工逐条确认。
+
 ## 5. 产物完整性（每个 Release 都要做）
 
 - [ ] `dist/` 下每个产物都有对应 `SHA256SUMS.txt` 条目，且 `sha256sum -c SHA256SUMS.txt` 通过。
