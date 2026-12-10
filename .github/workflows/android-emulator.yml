@@ -167,6 +167,11 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_6
+          # 共享 Runner 内存紧张时 lmkd 会强杀 com.google.android.gms；Tauri 的
+          # WebView 依赖 GMS FontsProvider，会被连带 kill（ActivityManager:
+          # "depends on provider ... FontsProvider in dying proc"）。加大 AVD
+          # RAM 降低环境性误杀概率；应用自身的存活/崩溃断言一律不放宽。
+          ram-size: 4096M
           ndk: 26.1.10909125
           cmake: '3.22.1'
           disable-animations: true

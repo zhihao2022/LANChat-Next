@@ -20,6 +20,10 @@ PKG="${TEST_PACKAGE:-com.lanchat.next}"
 APK="${TEST_APK:?ERROR: TEST_APK must point to the signed x86_64 test APK}"
 ART="${SMOKE_ARTIFACTS:-android-smoke-artifacts}"
 ALIVE_SECONDS="${ALIVE_SECONDS:-45}"
+# 模拟器环境噪声兜底：GMS 被 lmkd 强杀时，Android 会连带杀死依赖其
+# FontsProvider 的应用（WebView 的 downloadable fonts）。允许在 *精确匹配*
+# 该 logcat 签名时重启一次；命中真实崩溃仍一律失败（见 assert_alive_for）。
+GMS_KILL_RETRIES=1
 
 mkdir -p "$ART"
 
@@ -86,6 +90,20 @@ assert_alive_for() {
   local deadline=$((SECONDS + secs))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if [ -z "$(get_pid)" ]; then
+      # 环境噪声兜底：仅当 logcat 明确出现 "depends on provider ... FontsProvider
+      # in dying proc"（GMS 被系统杀死，WebView 依赖其字体提供器被连带 kill）
+      # 且尚未用掉重试次数时，才重启一次；任何真实崩溃仍然 fail。
+      if [ "$GMS_KILL_RETRIES" -gt 0 ] && adb logcat -d -t 300 2>/dev/null \
+          | grep -q 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc'; then
+        GMS_KILL_RETRIES=$((GMS_KILL_RETRIES - 1))
+        info "ENVIRONMENTAL KILL: $PKG was killed as a GMS FontsProvider dependency (emulator artifact, not an app crash); relaunching (retries left: $GMS_KILL_RETRIES)"
+        launch_app
+        if ! wait_for_pid 30 >/dev/null; then
+          fail "$PKG did not come back after relaunch following GMS environmental kill"
+        fi
+        deadline=$((SECONDS + secs))
+        continue
+      fi
       fail "process $PKG disappeared during the ${secs}s stability window"
     fi
     sleep 2
