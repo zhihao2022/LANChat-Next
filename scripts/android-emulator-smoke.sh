@@ -237,12 +237,20 @@ if [ -n "$SETTINGS_LINE" ]; then
     CX=$(( (X1 + X2) / 2 )); CY=$(( (Y1 + Y2) / 2 ))
     info "Tapping settings control at ($CX,$CY)"
     adb shell input tap "$CX" "$CY"
-    sleep 2
-    if ! dump_ui "$ART/uiautomator-settings.xml"; then
-      fail "uiautomator dump failed after tapping settings"
-    fi
-    if grep -qiE '保存|Save' "$ART/uiautomator-settings.xml" \
-       && grep -qiE '端口|Port|下载路径|Download|自动下载|Auto' "$ART/uiautomator-settings.xml"; then
+    # WebView 的无障碍节点在点击后可能短暂为空（dump 中 WebView 为 NAF 且无子节点，
+    # 但截图显示设置面板确已打开）。重新 dump 若干次直到面板文字出现，避免瞬时
+    # accessibility flakiness 造成误报；断言本身不放宽，仍要求 Save + 设置字段可见。
+    SETTINGS_OK=0
+    for attempt in 1 2 3 4 5; do
+      sleep 2
+      if dump_ui "$ART/uiautomator-settings.xml" \
+         && grep -qiE '保存|Save' "$ART/uiautomator-settings.xml" \
+         && grep -qiE '端口|Port|下载路径|Download|自动下载|Auto' "$ART/uiautomator-settings.xml"; then
+        SETTINGS_OK=1
+        break
+      fi
+    done
+    if [ "$SETTINGS_OK" -eq 1 ]; then
       pass "settings panel opened via UI tap (save button + settings fields visible)"
     else
       fail "settings panel did not appear after tapping the settings control"
