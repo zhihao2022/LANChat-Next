@@ -312,9 +312,9 @@ peer 名称来自 UDP，攻击者可任意设置。Web 模式下没有 CSP，存
 
 **License**
 
-- 根目录没有 `LICENSE`；README 声称 MIT（`README.md:301-303`、`README_CN.md:303`）。
-- `Cargo.toml:1-5` 没有 `license`/`repository`。
-- 建议：补 MIT LICENSE（需确认版权人名称和年份）、`Cargo.toml` 加 `license = "MIT"` 与 `repository`、README 链接 LICENSE。
+- ~~根目录没有 `LICENSE`；README 声称 MIT。~~（**已解决 2026-12-10**：根目录 `LICENSE` 已落盘，MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖本项目新增改动；上游 cap153 代码版权与提交历史保留。详见 `docs/LICENSE_STATUS.md`、`THIRD_PARTY_NOTICES.md`。）
+- ~~`Cargo.toml:1-5` 没有 `license`/`repository`。~~（已解决：`Cargo.toml` 已加 `license = "MIT"`。）
+- ~~建议：补 MIT LICENSE（需确认版权人名称和年份）……~~（已解决，不再需要确认版权年份；上游版权行从未被确认，不得编造。）
 - 潜在资产合规：`src/css/vscode.css` 看起来是 VS Code Dark+ 配色；如果复制自 VS Code，需保留 MIT 版权声明。图标看起来是 Tauri 默认图标，发布前确认来源。**未验证，仅提示。**
 
 **CI**

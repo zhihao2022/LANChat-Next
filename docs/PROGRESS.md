@@ -5,7 +5,7 @@
 
 ## 当前阶段
 
-**阶段：S0–S9 全部完成；完成品牌统一（LANChat-Next / 0.2.0-beta.2 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。许可证事项已解决（`LICENSE` 已落盘，见 `docs/LICENSE_STATUS.md`），不再是发布阻断项。**
+**阶段：S0–S9 全部完成；完成品牌统一（LANChat-Next / 0.2.0-beta.3 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。许可证事项已解决（`LICENSE` 已落盘，见 `docs/LICENSE_STATUS.md`），不再是发布阻断项。2026-12-10 新增 Android 启动闪退修复 + x86_64 模拟器运行门禁（见 `.github/workflows/android-emulator.yml`）。**
 
 ### 2026-12-09 本会话进展（HISTORY）
 
@@ -23,7 +23,7 @@
 - **两实例隔离端到端测试（本机 Windows ARM64，真实运行 lanchat-web.exe，非仅单测）**：见下方「2026-12-09 端到端实测」节。
 - **依赖安全审计**：本机 `cargo-audit` 未安装且网络受限（`schannel SEC_E_NO_CREDENTIALS`），不重复失败命令；改由 GitHub Actions `taiki-e/install-action` + `cargo audit` 承担（工作流已就绪，待 push 后触发）。
 - **敏感信息扫描**：工作区（排除 target）与 200 条提交历史均无真实密钥/token/私钥/聊天库公开。唯一低风险项为历史提交 `bfcf978` 曾硬编码 Android debug keystore 默认口令 `android`，已在 `3a8512b` 移除（历史保留，故仍可检索到）。
-- **gh 登录**：`zhihao2022`，scopes `gist/read:org/repo/workflow`，具备建仓+push+Release 权限。上游 `cap153/LANChat` 确认 `license=null`、无 LICENSE 文件、仅 README 一行无版权人 MIT 字样（见 docs/LICENSE_STATUS.md）。**因此未创建公开仓库、未改 remote、未 push、未打 tag、未发布 Release。**
+- **gh 登录**：`zhihao2022`，scopes `gist/read:org/repo/workflow`，具备建仓+push+Release 权限。上游 `cap153/LANChat` 确认 `license=null`、无 LICENSE 文件、仅 README 一行无版权人 MIT 字样（见 docs/LICENSE_STATUS.md）。**（2026-12-09 状态：当时未创建公开仓库/未 push/未打 tag/未发布 Release。2026-12-10 更新：已创建公开仓库 `zhihao2022/LANChat-Next`、`git remote` 已指向该仓库并 push，Pre-release 待 Android 运行门禁通过后打 tag 发布。）**
 
 ### 2026-12-09 端到端实测（真实运行两实例，非仅单测）
 
