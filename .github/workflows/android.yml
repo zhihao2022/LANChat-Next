@@ -164,8 +164,8 @@ jobs:
           cp "$BADGING" dist/AAPT_BADGING.txt
           grep -q "package: name='com.lanchat.next'" "$BADGING" \
             || { echo "ERROR: unexpected package name (expected com.lanchat.next)." >&2; exit 1; }
-          grep -q "versionName='0.2.0-beta.2'" "$BADGING" \
-            || { echo "ERROR: unexpected versionName (expected 0.2.0-beta.2)." >&2; exit 1; }
+          grep -q "versionName='0.2.0-beta.3'" "$BADGING" \
+            || { echo "ERROR: unexpected versionName (expected 0.2.0-beta.3)." >&2; exit 1; }
           grep -q "native-code: 'arm64-v8a'" "$BADGING" \
             || { echo "ERROR: native-code arm64-v8a not found." >&2; exit 1; }
           echo "APK metadata check: OK"
@@ -175,7 +175,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           test -s lanchat-aarch64.apk || { echo "ERROR: signed APK missing; nothing to stage." >&2; exit 1; }
-          cp lanchat-aarch64.apk "dist/LANChat-Next_0.2.0-beta.2_arm64.apk"
+          cp lanchat-aarch64.apk "dist/LANChat-Next_0.2.0-beta.3_arm64.apk"
           cd dist
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
             | sort | xargs -r sha256sum > SHA256SUMS.txt
@@ -197,7 +197,7 @@ jobs:
 # 2. 本 job 没有 continue-on-error；stage 步骤也没有 `|| true`：没有签名 APK
 #    就失败，release.yml 的 `needs: [build, android]` 会因此阻断发布。
 # 3. 校验失败（包名 / 版本 / arm64-v8a 不符）同样会让 job 失败，避免发错包。
-# 4. 正式对外分发前仍须确认 LICENSE 版权人（见 docs/LICENSE_STATUS.md）。
+# 4. 许可证事项已解决：见根目录 LICENSE 与 THIRD_PARTY_NOTICES.md。
 # 5. Android ↔ Windows 真机互联尚未验证，见 release 正文“真机互联验证进行中”。
 # 6. 已移除 android-actions/setup-android@v3：它内部执行 `sdkmanager tools`，
 #    而 `tools` 包已从新版 Android SDK 仓库退役（CI run 48352139444 报

@@ -8,12 +8,12 @@ LANChat 是一个局域网即时通信与文件传输应用，无注册、无中
 
 - 平台：Linux 桌面、Windows 桌面（x64 / ARM64）、Android、独立 Web 服务端
 - 技术栈：Rust 2021 + Axum + SQLx/SQLite + tokio-tungstenite；桌面外壳为 Tauri v2；前端为原生 JS（无构建步骤，`src/` 即产物）
-- 版本：`0.2.0-beta.2`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 两处需同步）
-- 独立发行版名称：`LANChat-Next`，应用标识 `com.lanchat.next`（与原版 `com.lanchat.app` 隔离，数据目录独立）。上游为 `cap153/LANChat`；公开分发仍受 LICENSE 版权人未确认阻断，见 `docs/LICENSE_STATUS.md`。
+- 版本：`0.2.0-beta.3`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处需同步；Android versionCode 为 `2`）
+- 独立发行版名称：`LANChat-Next`，应用标识 `com.lanchat.next`（与原版 `com.lanchat.app` 隔离，数据目录独立）。上游为 `cap153/LANChat`，其原始提交历史与版权声明保留。许可证事项已解决（根目录 `LICENSE`，MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖本项目新增改动），不再是发布阻断项，见 `docs/LICENSE_STATUS.md` 与 `THIRD_PARTY_NOTICES.md`。
 
 **安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
 
-> ⚠️ **当前状态：0.2.0-beta.2 预发布候选。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`），但这是 beta 版本，**尚未完成两台真机 GUI 的完整文件传输验证**；仍建议在隔离环境验证，不要作为正式版对外分发。公开分发另受 LICENSE 版权人未确认阻断（见 `docs/LICENSE_STATUS.md`、`docs/PUBLISH_UNBLOCK.md`）。
+> ⚠️ **当前状态：0.2.0-beta.3 预发布候选。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`），但这是 beta 版本，**尚未完成两台真机 GUI 的完整文件传输验证**；仍建议在隔离环境验证，不要作为正式版对外分发。许可证事项已解决，不再是发布阻断项（见 `docs/LICENSE_STATUS.md`、`THIRD_PARTY_NOTICES.md`）。
 
 ## 2. 架构地图
 
@@ -112,15 +112,16 @@ Windows 注意事项：
 - ❌ 提交 `*.db`、keystore、`config.json`、构建产物（`.gitignore` 已覆盖，别绕过）
 - ❌ 关闭杀毒/EDR、加排除项、用 Bypass 绕过执行策略
 - ❌ 在未完成 P0 修复的版本上做真实网络环境测试或对外分发
-- ❌ 在未确认版权人的情况下擅自填写 LICENSE 里的 Copyright 行
+- ❌ 未经所有者授权擅自填写/更改 LICENSE 里的 Copyright 行，或把上游 cap153 代码的版权归为本项目所有（上游版权行从未被确认，不得编造；新增改动的署名见 `THIRD_PARTY_NOTICES.md`）
 - ❌ `src/css/vscode.css` 的来源未核实前，不扩大其使用范围（见 `docs/P0_REVIEW.md` §6）
 
 ## 9. 已知未决问题
 
-见 `docs/DEVELOPMENT_PLAN.md` §8「开放决策」。当前主要三项：
+见 `docs/DEVELOPMENT_PLAN.md` §8「开放决策」。当前主要两项（许可证事项已于 2026-12-10 解决，不再是开放项）：
 
-1. **LICENSE 版权人**——README 声称 MIT 但仓库无 `LICENSE` 文件，`Cargo.toml` 无 `license` 字段。**版权人未确认前不得填写 Copyright 行。**
-2. **是否保留 v1 心跳兼容**——`docs/DEVICE_AUTH_DESIGN.md` §4.4 的设计是"接受但标记 `unverified`、禁用于文件传输"；若可放弃与旧客户端互通，直接拒绝 v1 更简单。
-3. **TLS 落地阶段**——现排在 S6（P0 止血之后）；若要求 P0 阶段即加密，S4/S5/S7 需整体后移。
+1. **是否保留 v1 心跳兼容**——`docs/DEVICE_AUTH_DESIGN.md` §4.4 的设计是"接受但标记 `unverified`、禁用于文件传输"；若可放弃与旧客户端互通，直接拒绝 v1 更简单。
+2. **TLS 落地阶段**——现排在 S6（P0 止血之后）；若要求 P0 阶段即加密，S4/S5/S7 需整体后移。
+
+许可证已解决：根目录 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖本项目新增改动），上游 cap153 代码版权与提交历史保留，见 `docs/LICENSE_STATUS.md` 与 `THIRD_PARTY_NOTICES.md`。
 
 认证模型（每实例 Ed25519 身份 + TOFU + TLS 指纹 pinning）已在 `docs/DEVICE_AUTH_DESIGN.md` 选定，不再是开放项。

@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# LANChat-Next —— 模拟器运行时冒烟门禁
+#
+# 由 .github/workflows/android-emulator.yml 的 reactivecircus/android-emulator-runner
+# 在已启动的 x86_64 / API 34 模拟器内调用。此脚本 *不* 负责构建或签名 APK，
+# 只负责：安装 → 启动 → 进程存活 → UI 渲染 → 重启 → 设置面板 → logcat 致命扫描。
+#
+# 任何断言失败都会打印 "SMOKE FAIL: ..." 并以非 0 退出，从而阻断发布。
+# 不使用 `|| true`，不静默跳过检查。
+#
+# 输入（环境变量，均有默认值）：
+#   TEST_APK        待安装的（已签名 debug）x86_64 APK 绝对路径
+#   TEST_PACKAGE    应用包名，默认 com.lanchat.next
+#   SMOKE_ARTIFACTS 诊断产物输出目录
+#   ALIVE_SECONDS   进程存活观察窗口秒数，默认 45
+
+set -euo pipefail
+
+PKG="${TEST_PACKAGE:-com.lanchat.next}"
+APK="${TEST_APK:?ERROR: TEST_APK must point to the signed x86_64 test APK}"
+ART="${SMOKE_ARTIFACTS:-android-smoke-artifacts}"
+ALIVE_SECONDS="${ALIVE_SECONDS:-45}"
+
+mkdir -p "$ART"
+
+# ---------------------------------------------------------------------------
+# 致命日志模式清单（大小写不敏感匹配）。为避免误报，"abort" 只在 abort() 形式
+# 匹配；PANIC 作为崩溃标记保留。若将来出现良性日志触发，请在此清单上做精确化，
+# 不要删除整类检查。
+# ---------------------------------------------------------------------------
+FATAL_PATTERN='FATAL EXCEPTION|AndroidRuntime|java\.lang\.|kotlin\.|UnsatisfiedLinkError|panicked at|thread .main. panicked|Rust panic|PANIC|F DEBUG|signal 11|SIGSEGV|SIGABRT|libc: Fatal signal|abort\(\)'
+
+info() { echo "[smoke] $*"; }
+pass() { echo "SMOKE PASS: $*"; }
+manual() { echo "SMOKE MANUAL: $*"; }
+
+# 失败收尾：无论成功失败都落盘 logcat；失败时额外抓截图与 UI dump。
+finalize() {
+  local code="$1"
+  set +e
+  adb logcat -d > "$ART/logcat-final.txt" 2>&1
+  if [ "$code" -ne 0 ]; then
+    adb shell screencap -p /sdcard/lanchat-smoke-fail.png >/dev/null 2>&1
+    adb pull /sdcard/lanchat-smoke-fail.png "$ART/screenshot-fail.png" >/dev/null 2>&1
+    adb shell uiautomator dump /sdcard/lanchat-smoke-fail.xml >/dev/null 2>&1
+    adb pull /sdcard/lanchat-smoke-fail.xml "$ART/uiautomator-fail.xml" >/dev/null 2>&1
+    echo "Diagnostics written to $ART" >&2
+  fi
+  exit "$code"
+}
+
+fail() {
+  echo "SMOKE FAIL: $*" >&2
+  finalize 1
+}
+
+# 返回当前进程 pid（取 pidof 第一个）；没有进程则输出空串，且始终返回 0。
+get_pid() {
+  local out
+  if out="$(adb shell pidof "$PKG" 2>/dev/null | tr -d '\r\n' | awk 'NR==1 {print $1}')"; then
+    echo "$out"
+  else
+    echo ""
+  fi
+}
+
+# 等待进程出现，最多 timeout 秒；出现则回显 pid 并成功返回。
+wait_for_pid() {
+  local timeout="$1" deadline=$((SECONDS + timeout)) pid
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    pid="$(get_pid)"
+    if [ -n "$pid" ]; then
+      echo "$pid"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# 在 secs 秒内持续确认进程存活；一旦消失立即失败。
+assert_alive_for() {
+  local secs="$1" deadline=$((SECONDS + secs))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if [ -z "$(get_pid)" ]; then
+      fail "process $PKG disappeared during the ${secs}s stability window"
+    fi
+    sleep 2
+  done
+}
+
+# 把当前 UI hierarchy dump 到 out；uiautomator 偶发 "could not get idle state"，重试 3 次。
+dump_ui() {
+  local out="$1" i
+  for i in 1 2 3; do
+    if adb shell uiautomator dump /sdcard/lanchat-window.xml >/dev/null 2>&1; then
+      if adb pull /sdcard/lanchat-window.xml "$out" >/dev/null 2>&1 && [ -s "$out" ]; then
+        return 0
+      fi
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+launch_app() {
+  # monkey 会拉起 LAUNCHER Activity，不依赖具体 Activity 类名。
+  adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > "$ART/monkey-launch.txt" 2>&1
+}
+
+info "Waiting for emulator device"
+adb wait-for-device
+
+info "Clearing logcat to establish a launch-time window"
+if ! adb logcat -c >/dev/null 2>&1; then
+  info "logcat clear unavailable (continuing)"
+fi
+
+# Android 13+ 通知权限弹窗会挡住 UI 点击，安装后预先授予（best effort，明确提示）。
+grant_post_notifications() {
+  if adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS >/dev/null 2>&1; then
+    info "POST_NOTIFICATIONS granted"
+  else
+    info "POST_NOTIFICATIONS not granted (permission may not be declared; continuing)"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 1. 安装
+# ---------------------------------------------------------------------------
+test -s "$APK" || fail "test APK not found or empty: $APK"
+info "Installing $APK"
+if ! adb install -r "$APK" > "$ART/adb-install.txt" 2>&1; then
+  cat "$ART/adb-install.txt" >&2
+  fail "adb install -r failed"
+fi
+pass "adb install -r succeeded"
+grant_post_notifications
+
+# ---------------------------------------------------------------------------
+# 2. 启动 + 进程存活
+# ---------------------------------------------------------------------------
+info "Launching $PKG via monkey"
+if ! launch_app; then
+  cat "$ART/monkey-launch.txt" >&2
+  fail "app launch (monkey) failed"
+fi
+
+if ! PID="$(wait_for_pid 30)"; then
+  adb logcat -d > "$ART/logcat-launch.txt" 2>&1
+  fail "process $PKG never appeared within 30s after launch"
+fi
+info "Process appeared with pid $PID"
+echo "$PID" > "$ART/pid-first.txt"
+
+# 窗口化 logcat：启动后立刻抓取一次，作为启动阶段证据。
+adb logcat -d > "$ART/logcat-launch.txt" 2>&1
+
+assert_alive_for "$ALIVE_SECONDS"
+pass "process stayed alive for ${ALIVE_SECONDS}s after launch"
+
+# ---------------------------------------------------------------------------
+# 3. UI 渲染断言（结构 + 已验证的稳定字符串，兼容中/英两种语言）
+#    来源：src/index.html 顶部按钮与 src/js/ui.js 的 i18n 字典：
+#      zh: 设置 / 添加 / 主题      en: Settings / Add / Theme
+# ---------------------------------------------------------------------------
+if ! dump_ui "$ART/uiautomator-main.xml"; then
+  fail "uiautomator dump failed after 3 retries"
+fi
+grep -q "$PKG" "$ART/uiautomator-main.xml" || fail "app window ($PKG) not present in UI hierarchy"
+NODE_COUNT=""
+if NODE_COUNT="$(grep -o '<node' "$ART/uiautomator-main.xml" | wc -l)"; then :; fi
+[ "$NODE_COUNT" -ge 3 ] || fail "UI hierarchy too small ($NODE_COUNT nodes); main UI did not render"
+grep -qiE 'WebView|设置|Settings|添加|Add|主题|Theme' "$ART/uiautomator-main.xml" \
+  || fail "no WebView node and no known main-UI text (设置/Settings, 添加/Add, 主题/Theme) in UI dump"
+pass "main UI rendered (nodes=$NODE_COUNT, package + WebView/known text present)"
+
+# ---------------------------------------------------------------------------
+# 4. 退出/重启断言
+# ---------------------------------------------------------------------------
+info "Force-stopping and relaunching $PKG"
+adb shell am force-stop "$PKG"
+sleep 2
+if [ -n "$(get_pid)" ]; then
+  fail "process $PKG still alive after am force-stop"
+fi
+if ! launch_app; then
+  cat "$ART/monkey-launch.txt" >&2
+  fail "relaunch (monkey) failed after force-stop"
+fi
+if ! PID2="$(wait_for_pid 30)"; then
+  adb logcat -d > "$ART/logcat-relaunch.txt" 2>&1
+  fail "process $PKG did not come back within 30s after force-stop"
+fi
+echo "$PID2" > "$ART/pid-second.txt"
+assert_alive_for 20
+pass "force-stop + relaunch succeeded (pid $PID2 alive)"
+
+# ---------------------------------------------------------------------------
+# 5. 基本设置操作：顶部"设置/Settings"按钮是稳定控件（index.html #settings-btn，
+#    ui.js initSettings() 点击后显示 #settings-panel）。用 uiautomator bounds 定位
+#    并点击，再断言设置面板出现。若辅助功能未暴露该控件，按需求记为 MANUAL。
+# ---------------------------------------------------------------------------
+SETTINGS_LINE=""
+if SETTINGS_LINE="$(grep -oE '<node[^>]*text="(设置|Settings)"[^>]*>' "$ART/uiautomator-main.xml" | sed -n '1p')"; then :; fi
+if [ -n "$SETTINGS_LINE" ]; then
+  BOUNDS=""
+  if BOUNDS="$(printf '%s\n' "$SETTINGS_LINE" | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | sed -n '1p')"; then :; fi
+  if [ -z "$BOUNDS" ]; then
+    manual "settings control found but no bounds in uiautomator dump; settings interaction left to real-device verification"
+  else
+    X1="$(printf '%s\n' "$BOUNDS" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\1/')"
+    Y1="$(printf '%s\n' "$BOUNDS" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\2/')"
+    X2="$(printf '%s\n' "$BOUNDS" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\3/')"
+    Y2="$(printf '%s\n' "$BOUNDS" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\4/')"
+    CX=$(( (X1 + X2) / 2 )); CY=$(( (Y1 + Y2) / 2 ))
+    info "Tapping settings control at ($CX,$CY)"
+    adb shell input tap "$CX" "$CY"
+    sleep 2
+    if ! dump_ui "$ART/uiautomator-settings.xml"; then
+      fail "uiautomator dump failed after tapping settings"
+    fi
+    if grep -qiE '保存|Save' "$ART/uiautomator-settings.xml" \
+       && grep -qiE '端口|Port|下载路径|Download|自动下载|Auto' "$ART/uiautomator-settings.xml"; then
+      pass "settings panel opened via UI tap (save button + settings fields visible)"
+    else
+      fail "settings panel did not appear after tapping the settings control"
+    fi
+  fi
+else
+  manual "settings control text not exposed by uiautomator; settings interaction left to real-device verification"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. logcat 致命模式扫描
+# ---------------------------------------------------------------------------
+adb logcat -d > "$ART/logcat-final.txt" 2>&1
+if grep -iEq "$FATAL_PATTERN" "$ART/logcat-final.txt"; then
+  grep -iEn "$FATAL_PATTERN" "$ART/logcat-final.txt" > "$ART/fatal-matches.txt" 2>&1
+  echo "---- fatal logcat matches ----" >&2
+  cat "$ART/fatal-matches.txt" >&2
+  fail "fatal pattern found in logcat (see fatal-matches.txt)"
+fi
+pass "no fatal crash pattern in logcat"
+
+info "All automated runtime checks completed"
+finalize 0

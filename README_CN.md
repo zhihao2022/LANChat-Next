@@ -1,339 +1,93 @@
-
 # LANChat-Next
 
-> 一个跨平台的、无需注册的、支持文件传输的局域网聊天软件。独立二次开发发行版（版本 `0.2.0-beta.2`，应用标识 `com.lanchat.next`），基于 [cap153/LANChat](https://github.com/cap153/LANChat) 并保留原始提交历史。
->
-> ⚠️ 安全加固已完成（S0~S9，111 项测试通过），但**正式公开发布受 LICENSE 版权人确认阻断**，详见 [docs/LICENSE_STATUS.md](docs/LICENSE_STATUS.md)。仅建议在隔离网络验证。
->
-> 🌐 [English Documentation](README.md)
+LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无需注册、无中心服务器：同一网络中的设备会自动发现彼此并直接通信。当前版本为 `0.2.0-beta.3`（应用标识 `com.lanchat.next`），是基于 [cap153/LANChat](https://github.com/cap153/LANChat) 的独立发行版。
 
-<img width="1923" height="2104" alt="image" src="https://github.com/user-attachments/assets/454c170a-272a-4997-b096-569fc7c4dc53" />
+> Beta 预发布版本：使用前请先阅读「已知限制」。
 
 ## 特性
 
-- 🚀 **无需注册** - 自动生成随机用户名，点击用户名即可修改
-- 💻 **跨平台支持** - Linux 桌面端、Windows 桌面端、Android App、Web 端
-- 🔍 **自动发现** - 基于 UDP 广播/组播的局域网设备自动发现
-- 🔗 **手动发现** - 支持 IP 地址、域名、主机名，跨 VLAN / WireGuard 也能互通
-- 🔄 **智能回复** - 收到心跳自动回复，只需一方手动添加即可双向发现
-- 💬 **实时聊天** - 支持文本消息、流式消息和文件传输
-- 📁 **文件传输** - 支持大文件分块传输，可设置自动接收
-- 📸 **图片预览** - 图片消息自动预览
-- 💾 **历史记录** - SQLite 数据库保存聊天记录
-- 🔧 **端口配置** - 可在设置中自定义服务端口，支持 CLI 参数覆盖
-- 📂 **数据库路径** - 支持自定义数据库存储位置，配置文件持久化
-- 🌐 **Web 端** - 可部署到无图形界面服务器
-- 🔔 **系统通知** - Linux 桌面端、Windows 桌面端、Android App、Web 端均支持
-- 💡 **托盘图标闪烁** - 点击后跳转最新未读，右键菜单开/关通知
-- 🌍 **中英文界面** - 自动检测系统语言，支持手动切换，托盘菜单即时热更新
-- 🤖 **[LANClaw](https://github.com/cap153/LANClaw) 智能机器人** - 由 Pi 驱动的 AI 聊天机器人，支持自动回复、文件分析和定时任务
-- 📱 **Android 双轨文件引擎** — SAF 持久化权限 + Share Intent FD 缓存零拷贝双轨并行
-- 📁 **SAF 文件选择器** — Android 原生 `ACTION_OPEN_DOCUMENT`，选中的文件跨进程/跨重启持久可读
-- 🔁 **离线补发** — 离线消息自动缓存，上线后自动补发，支持文件消息
-- 🔗 **手动接收** - 关闭 **自动下载** 后，手动点击未下载文件即可下载
+- 通过 UDP 广播/组播自动发现局域网设备，并在设备列表中显示对端
+- 点对点文字消息；文件分块上传/下载传输
+- 每个安装实例持有 Ed25519 设备身份，采用首次信任（TOFU）机制，对端连接使用 TLS/mTLS + SPKI 指纹校验
+- WebSocket 与 HTTP API 均需认证（未认证的请求会被拒绝）
+- 配置与聊天记录保存在本地 SQLite，无云端依赖
+- 支持主题与语言切换（中文 / 英文界面）
+
+对端之间的传输加密由 TLS 提供。这不是经过安全审计或保证绝对安全的系统：在确认对端身份之前，请将局域网对端视为不可信。
+
+## 支持平台与下载
+
+请只从官方 GitHub Releases 页面下载：
+<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.3>
+
+| 平台 | 产物 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `LANChat-Next_0.2.0-beta.3_x64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Windows ARM64 | `LANChat-Next_0.2.0-beta.3_arm64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Android ARM64 | `LANChat-Next_0.2.0-beta.3_arm64.apk` | 使用项目发布密钥签名，包名 `com.lanchat.next` |
+| 独立 Web 服务端 | `lanchat-web`（Axum） | 可运行于服务器或无图形界面主机，通过浏览器访问；见下方浏览器限制 |
+| Linux 桌面 | 保留构建脚本与配置 | 本版本不作为发布目标 |
 
 ## 快速开始
 
-### aur
+1. 从上述官方 Releases 页面下载对应平台的产物，并用 `SHA256SUMS.txt` 校验 SHA-256：
+
+   ```powershell
+   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.3_x64-setup.exe
+   ```
+
+2. 安装。Windows 上运行 NSIS 安装包，SmartScreen 提示时选择「更多信息」→「仍要运行」。Android 上使用以下命令安装 APK：
+
+   ```bash
+   adb install LANChat-Next_0.2.0-beta.3_arm64.apk
+   ```
+
+   也可以把 APK 复制到手机后点击安装（需允许安装未知来源应用）。
+
+3. 将设备连接到同一局域网（同一网段），应用会自动发现对端并显示在设备列表中。
+
+4. 首次与对端通信时，按首次信任（TOFU）流程确认/信任对端；发现后即可发送文字消息，交换文件前请先确认对端身份。
+
+5. 在设备列表中打开对端即可聊天，或附加文件通过分块传输发送。
+
+若通过浏览器访问 Web 服务端，启动 `lanchat-web` 后在浏览器中打开其地址；请注意下方的文件发送限制。
+
+## 浏览器（Web）模式限制
+
+对端连接使用 mTLS + SPKI 指纹校验。浏览器无法出示所需的客户端证书，因此浏览器会话无法直接向对端发送文件。完整文件传输请使用桌面端或 Android 应用。Web 模式仍可用于文字消息以及接收/下载文件。
+
+## 已知限制
+
+- Beta 预发布版本：尚未完成两台真机之间完整的 GUI 文件传输会话验证。
+- Android ↔ Windows 真机局域网互通（OnePlus 13T / ColorOS ↔ Windows）仍需人工真机验证。模拟器 CI 只覆盖安装、启动与界面冒烟测试，无法验证 ARM64 原生行为、ColorOS 特性或真实局域网的设备发现与传输。
+- 浏览器 Web 模式下无法直接向对端发送文件：浏览器无法提供 mTLS 客户端证书；请使用桌面端或 Android 进行文件传输。
+- Windows 安装包未签名，会触发 SmartScreen 警告（选择「更多信息」→「仍要运行」）。
+- 请只从官方 GitHub Releases 页面下载，并用 `Get-FileHash -Algorithm SHA256` 与 `SHA256SUMS.txt` 比对校验。
+
+## 从源码构建
+
+完整的依赖要求与全部命令见 [docs/BUILD.md](docs/BUILD.md)。关键命令：
 
 ```bash
-paru -S lanchat-bin
+cd src-tauri && cargo build --release --bin lanchat --features desktop
+cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features
+cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis
 ```
 
-### Releases
+前端无需 Node.js 构建步骤：`src/` 目录本身就是产物（`tauri.conf.json` 中的 `frontendDist: "../src"`）。
 
-[https://github.com/cap153/LANChat/releases](https://github.com/cap153/LANChat/releases) 
+## 项目文档
 
-### 编译
+| 文档 | 内容 |
+| --- | --- |
+| [AGENTS.md](AGENTS.md) | 仓库导航、代码规范与安全不变量 |
+| [docs/BUILD.md](docs/BUILD.md) | 构建、打包与验证说明 |
+| [docs/DEVICE_AUTH_DESIGN.md](docs/DEVICE_AUTH_DESIGN.md) | 设备身份与认证模型设计 |
+| [docs/RELEASE_VERIFICATION.md](docs/RELEASE_VERIFICATION.md) | 发布前验证清单 |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 上游与第三方声明 |
 
-前置要求：
+## 许可证与归属
 
-[https://v2.tauri.app/start/prerequisites/](https://v2.tauri.app/start/prerequisites/)   
+仓库包含 MIT `LICENSE`。LANChat-Next 的修改部分版权声明为 Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)。上游 [cap153/LANChat](https://github.com/cap153/LANChat) 的 README 声明为 MIT，但未注明具体版权人；上游代码仍归 cap153 所有。详情见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-```bash
-# 桌面端
-cargo tauri build --bundles deb
-cargo tauri build --bundles rpm
-
-# apk
-cargo tauri android build --target aarch64
-./sign-apk.sh
-
-# windows桌面端
-cd src-tauri
-cargo xwin build --release --bin lanchat --target x86_64-pc-windows-msvc
-
-# Web 端（精简版，无 GUI 依赖）
-cd src-tauri
-cargo build --release --bin lanchat-web --features web --no-default-features
-cargo build --no-default-features --features web --release --target x86_64-pc-windows-gnu # windows网页端
-```
-
-也可以使用 Makefile 一键构建：
-
-```bash
-make all          # 构建测试过的所有平台
-make deb          # Linux .deb
-make rpm          # Linux .rpm
-make apk          # Android APK（自动签名）
-make windows-desktop  # Windows 桌面端（需要 cargo-xwin）
-make web          # Web 端 Linux
-make web-windows  # Web 端 Windows
-make help         # 查看帮助
-```
-
-## 下载与安装
-
-当前为预发布（beta），正式 Release 地址待 LICENSE 版权人确认后公布。在此之前请勿从第三方渠道下载安装包。Windows x64 / ARM64 提供 NSIS 安装包（`.exe`），下载后运行 `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 与 Release 页 `SHA256SUMS.txt` 比对。安装包未做代码签名，SmartScreen 会提示，需手动选择「仍要运行」。
-
-## Web 模式限制（mTLS）
-
-S6 起，对等通信改为 HTTPS/WSS + mTLS + SPKI 指纹 pinning。浏览器无法出示客户端证书，**不能直连对端的 mTLS 端口**，因此 Web 模式（浏览器直连）目前有以下限制：
-
-- **发送文件不可用**：浏览器原本把分块直接 POST 到对端 `/api/upload`，现已在 UI 层禁用。需要发文件时请使用桌面端 / Android 版本。
-- **作为发送方响应「手动下载」不可用**：浏览器无法把文件字节直传给接收端。
-- 历史遗留的明文直连函数（`apiCheckAutoDownload` / `apiRequestFile`）已删除。
-
-Web 模式仍可用：文字消息、文件 offer/request、自动接收文件、图片/文件下载、WebSocket 事件——这些都走同源 `/api/*` 代理，由 Rust 后端代为建立 mTLS 连接。如需完整文件收发，请使用桌面端。
-
-## 运行
-
-1. 启动服务（默认 `8888` 端口，可在设置中修改）：
-
-```bash
-# 桌面端
-lanchat
-
-# Web 端
-lanchat-web
-```
-
-CLI 参数 `--port` 和 `--db-path` 会覆盖配置文件中的对应设置，优先级最高。
-
-```bash
-# Web 端/桌面端
-lanchat --port 8889 --db-path /custom/path/lanchat.db
-```
-
-> [!TIP]
-> 通过指定不同端口和数据库路径可实现多开。  
-> 在**添加**功能中输入 `<IP>:<端口>`，即可跨端口发现。  
-> 任一端收到心跳后，回复机制会让双方自动互相发现。  
-
-2. 配置防火墙示例 (ufw):
-
-> [!IMPORTANT]
-> 确保对应端口的 TCP 和 UDP 均已放行。
-
-```bash
-# TCP：Web 页面和 WebSocket 通信
-sudo ufw allow 8888/tcp
-# UDP：设备发现（广播/组播/心跳）
-sudo ufw allow 8888/udp
-```
-
-## 自定义主题
-
-支持自定义`css`，文件名称随意，存储路径：
-
-- **Linux**: `~/.config/lanchat/`
-- **Windows**: `%APPDATA%\.config\lanchat`
-
-可以参考内置的主题：[https://github.com/cap153/LANChat/tree/main/src/css](https://github.com/cap153/LANChat/tree/main/src/css) 
-
-## 配置文件
-
-端口和语言等设置存储在 `config.json` 中，CLI 参数 `--port` 和 `--db-path` 拥有最高优先级。
-
-- **Linux**: `~/.config/lanchat/config.json`
-- **Windows**: `%APPDATA%\lanchat\config.json`
-- **macOS**: `~/Library/Application Support/lanchat/config.json`
-
-配置文件内容：
-
-```json
-{
-  "db_path": null,
-  "port": 8888,
-  "lang": "zh"
-}
-```
-
-| 字段      | 说明                                      |
-|-----------|-------------------------------------------|
-| `db_path` | [数据库路径](数据库路径)（`null` = 默认） |
-| `port`    | 监听端口：默认 8888                       |
-| `lang`    | 界面语言：`zh`（中文）、`en`（英文）
-
-## 数据库路径
-
-桌面端和 Web 端共享同一个数据库：
-
-- **Linux**: `~/.local/share/com.lanchat.next/lanchat.db`
-- **Windows**: `%APPDATA%\com.lanchat.next\lanchat.db`（LANChat-Next 与原版数据目录隔离，升级不会读取原版数据）
-
-可在设置面板中修改数据库路径，修改后需重启生效。路径存储在 `~/.config/lanchat/config.json`。
-
-## 功能状态
-
-### ✅ 已完成
-
-- [x] 自动生成随机用户名
-- [x] 点击用户名直接改名
-- [x] 局域网设备发现（UDP 广播/组播）
-- [x] 实时显示在线用户
-- [x] Web 端独立部署
-- [x] 桌面端和 Web 端共享数据库
-- [x] 设置页面（端口、数据库路径、下载路径）
-- [x] 消息历史记录查询
-- [x] 主题切换功能
-- [x] Android 端适配
-- [x] 文本消息传输
-- [x] 文件传输功能（桌面端 / Android；**Web 模式浏览器直发已禁用，见「Web 模式限制」**）
-- [x] Windows 端适配
-- [x] 单实例锁定功能
-- [x] 文件流式传输
-- [x] 根据系统内存动态调整文件分块大小
-- [x] 支持广播和组播
-- [x] Android 热点随机网段暴力覆盖
-- [x] Web 端文件消息点击直接下载（**发送侧 Web 模式不可用，见「Web 模式限制」**）
-- [x] 桌面端文件消息点击打开所在路径
-- [x] Android 端接收其他应用分享的文件并发送
-- [x] Android 端文件消息点击分享到其他应用
-- [x] 桌面端、Web 端支持拖拽文件发送
-- [x] 桌面端支持粘贴文件发送（零拷贝，Wayland 优先）
-- [x] Web 端支持粘贴文件发送（**Web 模式发送文件不可用，见「Web 模式限制」**）
-- [x] 图片消息自动预览
-- [x] 存在未读消息时红点标注
-- [x] 历史消息懒加载（滚动时触发加载历史消息）
-- [x] 删除指定聊天记录
-- [x] Android 端文件消息点击打开
-- [x] 重复文件智能去重（接收端存在文件相同且完整直接引用，文件不同自动重命名）
-- [x] 离线用户重新上线消息补发
-- [x] 剪切板图片粘贴发送
-- [x] 删除离线用户
-- [x] 清空聊天记录
-- [x] Android 端适配状态栏/三大金刚键
-- [x] [LANClaw](https://github.com/cap153/LANClaw) 流式 AI 回复
-- [x] 模型切换命令（`/model`）
-- [x] 新建会话命令（`/new`）
-- [x] 手动发现 IP / 域名 / 主机名（跨 VLAN / WireGuard）
-- [x] UDP 心跳自动回复（跨端口/跨网段自动发现）
-- [x] 系统通知（桌面: Windows PowerShell / Linux notify-send，Web: Notification API，Android: 原生通知）
-- [x] 托盘图标闪烁（未读消息时闪烁提示，点击后跳转最新未读）
-- [x] 通知开关（托盘右键菜单，仅桌面端）
-- [x] 手动接收文件
-- [x] Android SAF 持久化权限 + 零拷贝 FD 缓存双轨机制
-- [x] Android SAF 原生文件选择器（`ACTION_OPEN_DOCUMENT` + `takePersistableUriPermission`）
-- [x] 文件传输速度实时显示
-- [x] 配置文件路径按平台标准（Linux `~/.config/`、Windows `%APPDATA%`）
-- [x] 中英文界面（自动检测系统语言 + 手动切换 + 托盘热更新）
-
-### 🚧 进行中
-
-- [ ] 聊天室功能
-- [ ] 更换默认图标
-
-## 项目结构
-
-```
-LANChat/
-├── src/                      # 前端代码
-│   ├── css/
-│   │   ├── style.css        # 样式文件
-│   │   └── vscode.css       # VSCode 主题
-│   ├── js/
-│   │   ├── api.js           # API 封装（Tauri + HTTP 双端）
-│   │   ├── app.js           # 应用逻辑
-│   │   └── ui.js            # UI 交互
-│   └── index.html           # 主页面
-├── src-tauri/               # 后端代码（桌面端 + Web 端）
-│   ├── src/
-│   │   ├── main.rs          # 桌面端 Tauri 入口
-│   │   ├── server_main.rs   # Web 端独立入口
-│   │   ├── lib.rs           # Android 入口
-│   │   ├── commands.rs      # Tauri 桌面命令
-│   │   ├── web_server.rs    # HTTP/WebSocket 服务器
-│   │   ├── db.rs            # SQLite 数据库逻辑
-│   │   ├── config_file.rs   # 配置文件读写（config.json）
-│   │   ├── peers.rs         # 在线用户管理器
-│   │   ├── models.rs        # 数据模型
-│   │   ├── utils.rs         # 工具函数
-│   │   └── network/         # 网络模块
-│   │       ├── discovery.rs # UDP 设备发现（广播/组播/单播回复）
-│   │       └── messaging.rs # WebSocket 消息收发
-│   ├── capabilities/        # Tauri 权限配置
-│   ├── permissions/         # 自定义命令权限
-│   └── Cargo.toml
-├── Makefile                 # 一键构建脚本
-└── README_CN.md               # 中文说明
-```
-
-## 文件状态表整理
-
-| 角色       | 状态值                       | 显示文字 |
-|------------|------------------------------|----------|
-| **发送端** | `status: "pending"`          | 待上线   |
-| **发送端** | `file_status: "offering"`    | 待接收   |
-| **发送端** | `file_status: "uploading"`   | xx MB/s  |
-| **发送端** | `file_status: "sent"`        | 无文字   |
-| **接收端** | `file_status: "offered"`     | 未下载   |
-| **接收端** | `file_status: "invalid"`     | 已失效   |
-| **接收端** | `file_status: "downloading"` | xx MB/s  |
-| **接收端** | `file_status: "accepted"`    | 无文字   |
-
-## 疑难解答
-
-**Windows运行软件时提示找不到`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`：**（安装下面的软件）  
-[https://aka.ms/vs/17/release/vc_redist.x64.exe](https://aka.ms/vs/17/release/vc_redist.x64.exe)  
-[https://aka.ms/vs/17/release/vc_redist.x86.exe](https://aka.ms/vs/17/release/vc_redist.x86.exe)
-
-**Windows运行软件时提示未安装WebView2：**（安装WebView2）  
-[https://developer.microsoft.com/zh-cn/microsoft-edge/webview2](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2)
-
-**在线用户发送消息失败，发送出去的消息显示`待上线`：**  
-关闭流量，重新连接wifi等网络
-
-**NVIDIA显卡linux桌面端未正常渲染：**  
-desktop文件加上`Exec=env __NV_DISABLE_EXPLICIT_SYNC=1 lanchat`环境变量
-
-**跨 VLAN / WireGuard 场景：**  
-当设备处于不同 VLAN 或通过 WireGuard 连接时，UDP 广播无法跨网段。解决方案：在底部「添加」面板中填写对方的 IP 地址、域名或主机名加端口，系统会定期发送单播心跳完成发现（支持 DNS 解析，60 秒缓存）。
-
-> [!TIP]
-> 只要一方手动添加了对方地址，收到心跳后会**自动回复**一条心跳，双方都能互相发现。无需两边都设置。
-> 心跳回复包含 `|1` 标记，不会产生无限循环。
-
-## 技术栈
-
-- **后端**: Rust + Tauri 2.0
-- **前端**: 原生 HTML + CSS + JavaScript
-- **数据库**: SQLite (sqlx)
-- **网络**: UDP 广播/组播 + TCP/WebSocket 传输 + HTTP 分块上传
-- **Web 服务器**: Axum
-- **AI 机器人**: [LANClaw](https://github.com/cap153/LANClaw)（独立进程，通过 Pi RPC 驱动）
-
-
-## 许可证
-
-MIT License
-
-## 致谢
-
-- [Tauri](https://tauri.app/) - 跨平台应用框架
-- [Axum](https://github.com/tokio-rs/axum) - Web 框架
-- [SQLx](https://github.com/launchbadge/sqlx) - 异步 SQL 工具包
-
-## 赞助
-
-如果你觉得这个项目对你有帮助，可以请作者喝杯咖啡 ☕️
-
-<details>
-  <summary><b>点击展开赞赏码 (WeChat Pay)</b></summary>
-  <br />
-  <p align="center">
-    <img src=".github/wechat_sponsor.png" width="250" />
-    <br />
-  </p>
-  <p align="center">感谢您的支持！您的名字将被记录在 <a href="https://github.com/cap153/LANChat/blob/main/.github/SPONSOR.md#-%E6%84%9F%E8%B0%A2%E5%90%8D%E5%8D%95-backers">赞助者名单</a> 中。</p>
-</details>
+感谢 cap153 创建了 LANChat，LANChat-Next 基于此项目。

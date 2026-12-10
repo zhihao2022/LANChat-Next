@@ -1,0 +1,165 @@
+# LANChat-Next —— Android 运行时（模拟器）门禁
+#
+# 触发：workflow_dispatch 或 workflow_call（由 release.yml 以 uses: 调用）。
+# 目的：补齐此前 CI 只做"编译/签名/静态元数据"、缺少运行时验证的缺口。
+#       0.2.0-beta.2 的 ARM64 APK 在 OnePlus 13T 安装后启动即闪退，而静态
+#       检查全绿——本工作流专门用一个 x86_64 模拟器跑真实启动冒烟测试来兜底。
+#
+# ⚠️ 本 job 无任何 continue-on-error / skip：安装、启动、存活、UI、重启、
+#    logcat 致命扫描任一失败即 job 失败，release.yml 的 release job 会因此阻断。
+#
+# 说明：
+#   - 使用免费 ubuntu-latest + KVM 硬件加速（GitHub Runner 自带 /dev/kvm）。
+#   - 测试 APK 为 x86_64，签名用 CI 现场生成的 debug keystore，
+#     *绝不* 使用 release 签名 secret（ANDROID_KEYSTORE_B64 等）。
+#   - ARM64 release APK 仍由 android.yml 构建，本工作流不产出/发布任何 release 产物。
+#   - 门禁只覆盖"能装、能起、不闪退、UI 渲染、能重启、无致命日志"。
+#     ARM64 原生行为、ColorOS/OEM 差异、真机 LAN 发现/传输、SAF/Share Intent
+#     仍需真机人工验证（见 docs/RELEASE_VERIFICATION.md §4.1）。
+
+name: Android Runtime Test (Emulator)
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  android-runtime-test:
+    name: android runtime smoke (x86_64 emulator, API 34)
+    runs-on: ubuntu-latest
+    env:
+      # ubuntu-latest 已预装 Android SDK 且 license 已接受；直接用它。
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      TEST_APK: ${{ github.workspace }}/lanchat-x86_64-test.apk
+      TEST_PACKAGE: com.lanchat.next
+      SMOKE_ARTIFACTS: ${{ github.workspace }}/android-smoke-artifacts
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Verify pre-installed Android SDK and KVM
+        run: |
+          set -euo pipefail
+          test -d "$ANDROID_HOME" || { echo "ERROR: pre-installed Android SDK not found at $ANDROID_HOME" >&2; exit 1; }
+          test -e /dev/kvm || { echo "ERROR: /dev/kvm missing; hardware-accelerated emulator unavailable on this runner" >&2; exit 1; }
+          echo "Using SDK at $ANDROID_HOME with KVM acceleration"
+
+      - name: Install Android NDK / cmake / platform / build-tools
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install Rust toolchain (x86_64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Install tauri-cli v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Verify toolchain
+        run: |
+          rustc --version
+          cargo tauri --version
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-x86_64-runtime-test
+
+      - name: Init Tauri Android project (if missing)
+        working-directory: src-tauri
+        run: |
+          if [ ! -d gen/android ]; then
+            cargo tauri android init
+          fi
+
+      # x86_64 测试 APK：与 release 的 aarch64 互不干扰，留在工作区但不上传发布。
+      - name: Build x86_64 test APK
+        working-directory: src-tauri
+        run: cargo tauri android build --apk --target x86_64
+
+      # 现场生成一次性 debug keystore 并签名。store/key 同口令，绕开 Java keytool
+      # 对 PKCS12 忽略 -keypass 的行为（否则 apksigner --key-pass 会报 padding 错误）。
+      - name: Sign test APK with freshly generated debug keystore
+        run: |
+          set -euo pipefail
+          DEBUG_KS="$RUNNER_TEMP/lanchat-test-debug.jks"
+          DEBUG_PASS="lanchat-test-2026"
+          DEBUG_ALIAS="lanchat_test"
+          UNSIGNED="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*unsigned.apk' -print -quit)"
+          test -n "$UNSIGNED" || { echo "ERROR: unsigned x86_64 APK not found" >&2; exit 1; }
+          echo "Unsigned APK: $UNSIGNED"
+          keytool -genkeypair -v \
+            -keystore "$DEBUG_KS" \
+            -alias "$DEBUG_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 3650 \
+            -storepass "$DEBUG_PASS" -keypass "$DEBUG_PASS" \
+            -dname "CN=LANChat Test, OU=CI, O=LANChat-Next, L=Test, S=Test, C=CN" >/dev/null
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+            --ks "$DEBUG_KS" \
+            --ks-key-alias "$DEBUG_ALIAS" \
+            --ks-pass "pass:$DEBUG_PASS" \
+            --key-pass "pass:$DEBUG_PASS" \
+            --out "$TEST_APK" \
+            "$UNSIGNED"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$TEST_APK"
+          test -s "$TEST_APK" || { echo "ERROR: signed test APK missing" >&2; exit 1; }
+          echo "Debug-signed test APK ready at $TEST_APK"
+
+      - name: Ensure smoke script is executable
+        run: chmod +x scripts/android-emulator-smoke.sh
+
+      # 模拟器由 mature 的 reactivecircus/android-emulator-runner@v2 启动/等待，
+      # KVM 加速自动启用；script 在模拟器就绪后执行，失败会直接让本 step 失败。
+      - name: Run on-device runtime smoke test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ndk: 26.1.10909125
+          cmake: '3.22.1'
+          disable-animations: true
+          script: bash "$GITHUB_WORKSPACE/scripts/android-emulator-smoke.sh"
+
+      - name: Upload runtime smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-runtime-smoke
+          path: android-smoke-artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+
+# ---------------------------------------------------------------------------
+# 维护者备忘
+#
+# 1. 本工作流不读取任何 release 签名 secret；测试 APK 只用现场生成的 debug keystore。
+# 2. x86_64 模拟器只为"启动不闪退"兜底，无法代表 ARM64 真机行为；见
+#    docs/RELEASE_VERIFICATION.md §4.1 的真机人工项。
+# 3. 致命日志模式清单与断言细节写在 scripts/android-emulator-smoke.sh 顶部。
+# 4. release.yml 的 `release` job needs 包含 android-runtime-test，因此本 job 失败会阻断发布。
+# ---------------------------------------------------------------------------

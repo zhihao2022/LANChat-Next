@@ -4,21 +4,21 @@
 > 不能替代真实网络与交互验证。请在隔离局域网内（两台以上设备）完成。
 > 最后更新：2026-12-08（S8 完成后建立）。
 
-## 0. 发布阻断项（先于功能验证）
+## 0. 发布前检查（先于功能验证）
 
-- [ ] LICENSE 版权人/年份已确认，`LICENSE` 文件已补齐，`Cargo.toml` 补 `license` / `repository`，README 链接生效（见 `docs/LICENSE_STATUS.md`）。**未满足不得创建正式 tag。**
+- [x] LICENSE 事项已解决：根目录 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`）已落盘，上游归属与第三方声明见 `THIRD_PARTY_NOTICES.md`（见 `docs/LICENSE_STATUS.md`）。**不再是发布阻断项。**
 - [ ] `cargo audit` 无高危告警（S6 改了 `Cargo.toml`：x509-parser 提为正式依赖、reqwest 切 rustls-tls；CI 或本地安装 `cargo-audit` 后执行）。
-- [ ] `src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 的 `version` 一致（当前 `0.2.0-beta.2`），与拟发布 tag（如 `v0.2.0-beta.2`）一致。
+- [ ] `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处版本一致（当前 `0.2.0-beta.3`，Android `versionCode=2`），与拟发布 tag（如 `v0.2.0-beta.3`）一致。
 - [ ] `docs/PROGRESS.md` 状态与实际一致；工作流中的维护者备忘已核对。
 
 ## 1. Windows ARM64 真机验证（本机为 Windows on ARM64，可原生验证）
 
-安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.2_arm64-setup.exe`
-与 `.../msi/LANChat-Next_0.2.0-beta.2_arm64_en-US.msi`。安装后在隔离局域网用两台设备验证：
+安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.3_arm64-setup.exe`
+与 `.../msi/LANChat-Next_0.2.0-beta.3_arm64_en-US.msi`。安装后在隔离局域网用两台设备验证：
 
 | # | 项目 | 验证点 | 结果 |
 |---|---|---|---|
-| 1 | 启动 | NSIS 与 MSI 各自安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.2` | ☐ |
+| 1 | 启动 | NSIS 与 MSI 各自安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.3` | ☐ |
 | 2 | WebView2 | 界面完整渲染、无白屏、字体/图标正常（ARM64 WebView2 需为 ARM64 版本） | ☐ |
 | 3 | UDP 发现 | 同一 /24 子网的两台设备互相发现；跨网段/热点网段兜底；关防火墙后仍可发现；30% 模拟丢包下 60s 内不掉线 | ☐ |
 | 4 | 心跳容错 | 单包丢失/乱序不误判离线；连续静默 ≥6s 才置灰；重启对端后自动恢复在线 | ☐ |
@@ -46,6 +46,43 @@
 
 - [ ] CI `android.yml` 在配置 secret 后产出签名 APK，SHA-256 齐全。
 - [ ] 真机安装、SAF/Share Intent 两条文件路径（`android_fd.rs`）分别验证文件选取与收发。
+
+### 4.1 Android 运行时门禁（CI 模拟器，release 阻断项）
+
+`release.yml` 的 `android-runtime-test` job（调用 `.github/workflows/android-emulator.yml`）
+在免费 `ubuntu-latest` 上用 `reactivecircus/android-emulator-runner@v2` 启动
+**x86_64 / API 34 / pixel_6** 模拟器（KVM 硬件加速），构建并用 CI 现场生成的
+debug keystore 签名一个 x86_64 测试 APK（**绝不使用 release 签名 secret**），
+再执行 `scripts/android-emulator-smoke.sh`。任一断言失败即阻断发布（无
+`continue-on-error`、无 skip）。
+
+**CI 门禁覆盖（自动）：**
+
+- `adb install -r` 安装成功；
+- `monkey` 拉起 LAUNCHER，进程出现并在 45s 窗口内持续存活（闪退即失败）；
+- `am force-stop` 后重新拉起，进程再次存活（退出/重启测试）；
+- `uiautomator dump` 断言主界面渲染：UI hierarchy 含本应用包名、足够节点数、
+  且含 WebView 或已验证的稳定文字（`设置/Settings`、`添加/Add`、`主题/Theme`，
+  中英双语兼容，来自 `src/index.html` 与 `src/js/ui.js` i18n）；
+- 通过顶部"设置/Settings"按钮的 uiautomator bounds 点击尝试打开设置面板，
+  断言"保存/Save"与端口/下载路径/自动下载字段出现；若辅助功能未暴露该控件，
+  明确打印 `SMOKE MANUAL` 并转人工，不伪造通过；
+- 抓启动阶段与最终 `logcat -d`，按大小写不敏感扫描致命模式清单
+  （`FATAL EXCEPTION`、`AndroidRuntime`、`java.lang.`、`kotlin.`、
+  `UnsatisfiedLinkError`、`PANIC`/`panicked at`/`Rust panic`、`F DEBUG`、
+  `signal 11`/`SIGSEGV`/`SIGABRT`/`libc: Fatal signal`、`abort()`），命中即失败；
+- 失败时保存 logcat、uiautomator dump 与 `screencap` 截图，全部作为
+  `android-runtime-smoke` CI artifact（`if: always()`）上传。
+
+**CI 门禁不能覆盖（必须真机人工验证，见本节其余条目）：**
+
+- **ARM64 原生行为**：CI 跑的是 x86_64 模拟器，不能证明 arm64-v8a 原生库在
+  真机上的加载/兼容性（beta.2 的 OnePlus 13T 启动闪退正是真机 ARM64 问题）；
+- **ColorOS / OEM 定制行为**：厂商 WebView、权限弹窗、后台保活、电池优化差异；
+- **真实 LAN 点到点发现与传输**：UDP 发现、心跳、WS 认证、大文件/断点续传
+  需要两台以上真实设备在同一局域网内验证；
+- **SAF / Share Intent**：文件选择器与系统分享走真实存储权限，模拟器不能替代；
+- 因此本节原有的真机安装、SAF/Share Intent 收发条目仍为发布前必做项。
 
 ## 5. 产物完整性（每个 Release 都要做）
 

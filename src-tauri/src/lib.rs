@@ -29,6 +29,35 @@ pub mod trust;
 pub mod utils;
 pub mod web_server;
 
+/// 设备身份目录。
+///
+/// 桌面端沿用 `dirs::data_dir()/com.lanchat.next`，保持既有身份不变；
+/// 移动端（Android/iOS）没有 HOME / XDG_DATA_HOME 环境变量，`dirs::data_dir()`
+/// 会返回 `None`，旧逻辑会退化成相对路径 `./data`，在 Android 上不可写并导致
+/// 启动期 panic。移动端改用 Tauri 提供的应用私有数据目录。
+#[cfg(feature = "desktop")]
+fn identity_data_dir(handle: &AppHandle) -> std::path::PathBuf {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        use tauri::Manager;
+        match handle.path().app_data_dir() {
+            Ok(dir) => {
+                println!("[Lib] 移动端身份目录: {}", dir.display());
+                dir
+            }
+            Err(e) => {
+                eprintln!("[Lib] 无法获取移动端应用数据目录: {}", e);
+                crate::config_file::get_default_db_dir()
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = handle;
+        crate::config_file::get_default_db_dir()
+    }
+}
+
 // 仅在桌面端编译时包含 Tauri 运行函数
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -94,23 +123,40 @@ pub fn run() {
             let handle = app.handle().clone();
             APP_HANDLE.set(handle.clone()).ok();
 
-            tauri::async_runtime::block_on(async move {
+            // 启动期的错误必须写进日志再返回，移动端 panic 会被 Tauri 的
+            // stop_unwind 转成 abort，logcat 里只剩一条难以定位的 signal。
+            let result: Result<(), String> = tauri::async_runtime::block_on(async move {
                 println!("[Lib] 正在初始化数据库...");
-                let pool = db::init_db(&handle).await.expect("DB error");
+                let pool = match db::init_db(&handle).await {
+                    Ok(pool) => pool,
+                    Err(e) => {
+                        eprintln!("[Lib] FATAL: 数据库初始化失败: {}", e);
+                        return Err(format!("database init failed: {e}"));
+                    }
+                };
                 let my_name = db::get_username(&pool)
                     .await
                     .unwrap_or_else(|_| "Unknown".into());
 
-                let my_id = db::get_user_id(&pool).await.expect("无法获取或生成用户 ID");
+                let my_id = match db::get_user_id(&pool).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        eprintln!("[Lib] FATAL: 无法获取或生成用户 ID: {}", e);
+                        return Err(format!("user id init failed: {e}"));
+                    }
+                };
 
                 // 设备身份：Ed25519 私钥 + 自签证书，进程级单例。
-                // 放在数据库目录下，与运行时数据同处一个可写目录。
-                let identity = std::sync::Arc::new(
-                    crate::identity::Identity::load_or_create(
-                        &crate::config_file::get_default_db_dir(),
-                    )
-                    .expect("设备身份加载失败"),
-                );
+                // 移动端必须使用应用私有数据目录（见 identity_data_dir）。
+                println!("[Lib] 正在加载设备身份...");
+                let identity =
+                    match crate::identity::Identity::load_or_create(&identity_data_dir(&handle)) {
+                        Ok(id) => std::sync::Arc::new(id),
+                        Err(e) => {
+                            eprintln!("[Lib] FATAL: 设备身份加载失败: {}", e);
+                            return Err(format!("identity load failed: {e}"));
+                        }
+                    };
                 println!("[Lib] 我的设备指纹: {}", identity.display_id());
                 // S5：设置进程级身份单例，供 WS 认证帧构造使用。
                 let _ = crate::identity::set_global(identity.clone());
@@ -187,8 +233,9 @@ pub fn run() {
                     )
                     .await;
                 });
+                Ok(())
             });
-            Ok(())
+            result.map_err(|e| -> Box<dyn std::error::Error> { e.into() })
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -214,6 +214,18 @@ pub fn bind_identity(value: &mut Value, peer: &WsPeer) {
 mod tests {
     use super::*;
 
+    /// 测试临时目录：本机 `%TEMP%` 被安全软件限制（os error 5），
+    /// 与 identity.rs / pathsafe.rs 测试一致，改用 `target/test-tmp`。
+    fn test_dir(tag: &str) -> std::path::PathBuf {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&base).expect("创建 test-tmp 失败");
+        let dir = base.join(format!("{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("创建测试目录失败");
+        dir
+    }
+
     #[test]
     fn constant_time_eq_works() {
         assert!(constant_time_eq("abc", "abc"));
@@ -233,7 +245,7 @@ mod tests {
     #[tokio::test]
     async fn auth_frame_tampering_rejected_without_db() {
         // 用临时目录构造一个真实身份，检查签名校验与冒充检测。
-        let dir = std::env::temp_dir().join(format!("lanchat-auth-test-{}", uuid::Uuid::new_v4()));
+        let dir = test_dir("lanchat-auth-test");
         let ident = identity::Identity::load_or_create(&dir).expect("identity");
         let frame = build_ws_auth(&ident).expect("auth frame");
         assert!(is_ws_auth_frame(&frame));
@@ -272,7 +284,7 @@ mod tests {
 
     #[test]
     fn bind_identity_overwrites_claim() {
-        let dir = std::env::temp_dir().join(format!("lanchat-auth-bind-{}", uuid::Uuid::new_v4()));
+        let dir = test_dir("lanchat-auth-bind");
         let ident = identity::Identity::load_or_create(&dir).expect("identity");
         let peer = WsPeer {
             device_id: ident.device_id(),

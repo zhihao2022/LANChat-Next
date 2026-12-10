@@ -87,7 +87,7 @@
 - [ ] 依赖升级：§4 表中标记「S0 必做」的 8 项（`tauri`、`serde_json`、`url`、`tokio`、`anyhow`、`cookie`、`serde_with`、`rand`）+ `libsqlite3-sys`（随 `sqlx` 升级）。`rustls` 留到 S6。
 - [ ] 建测试骨架：`src-tauri/tests/` 下至少让 S1 的路径用例有落处；`[dev-dependencies]` 补 `tempfile`。
 - [ ] 加 `.github/workflows/ci.yml`：`fmt --check`、`clippy -D warnings`、`test`、`cargo audit`、`cargo deny`（licenses + advisories），env 设 `CARGO_PROFILE_DEV_DEBUG=0`。
-- [ ] `Cargo.toml` 补 `license`、`repository`、`description`（**版权人待确认后再填 `LICENSE` 文件**，见 §8）。
+- [ ] `Cargo.toml` 补 `license`、`repository`、`description`（`LICENSE` 已落盘，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，覆盖 LANChat-Next 新增改动；见 `docs/LICENSE_STATUS.md`）。
 - [ ] 加 `SECURITY.md`：威胁模型摘要、漏洞报告渠道、支持版本。
 - [ ] 加 Dependabot（`cargo` + `github-actions`）。
 
@@ -212,7 +212,7 @@
 
 ## 8. 开放决策（需项目所有者确认）
 
-1. **LICENSE 版权人**：README 声称 MIT，但仓库无 `LICENSE` 文件，`Cargo.toml` 无 `license` 字段。**按约束本轮不擅自填写版权信息**。待确认版权人署名与年份后，一次性补 `LICENSE`、`Cargo.toml` 的 `license`/`repository`、README 链接。
+1. ~~**LICENSE 版权人**~~（**已解决，2026-12-10**）：上游 README 声明 MIT 但无具体版权行；根目录已新增 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖 LANChat-Next 新增改动），上游 cap153 代码版权与提交历史保留。详见 `docs/LICENSE_STATUS.md` 与 `THIRD_PARTY_NOTICES.md`。不再是发布阻断项。
 2. **认证模型**：本文档采用"每安装实例 Ed25519 身份 + TOFU + TLS pinning"（见 `docs/DEVICE_AUTH_DESIGN.md`）。替代方案是"局域网共享口令"，实现更轻但无法抵御同网段主动攻击者，不推荐。
 3. **TLS 落地阶段**：本文档把 TLS 放在 S6（P0 止血之后）。若要求 P0 阶段就加密，需把 S6 提前到 S4 之前，代价是 S4/S5/S7 都延后且无法独立验收。
 4. **是否保留 v1 心跳兼容**：当前设计接受 v1 但标记 `unverified` 且禁止用于文件传输。若可接受只与 v2 客户端互通，可直接拒绝 v1，实现更简单。

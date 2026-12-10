@@ -4009,9 +4009,17 @@ mod transfer_integrity_tests {
         out
     }
 
+    /// 测试临时目录：本机 `%TEMP%` 被安全软件限制（os error 5），
+    /// 与 identity.rs / pathsafe.rs 测试一致，改用 `target/test-tmp`。
     fn temp_dir() -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lanchat_transfer_test_{}", uuid::Uuid::new_v4()));
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&base).expect("创建 test-tmp 失败");
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("transfer-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("创建测试目录失败");
         dir
     }

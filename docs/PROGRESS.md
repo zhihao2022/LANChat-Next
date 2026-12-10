@@ -1,16 +1,16 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-09（MIT 授权证据归档 + 第三方声明进入发布包 + CI 门槛复核；S8 SHA 双重哈希修复与文件字节隔离测试；公开发布仍被 LICENSE 版权人确认阻断）。
+> 最后更新：2026-12-10（许可证事项已解决：根目录 `LICENSE` 落盘，MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，上游 cap153 归属保留；不再是发布阻断项。此前 2026-12-09：MIT 授权证据归档 + 第三方声明进入发布包 + CI 门槛复核；S8 SHA 双重哈希修复与文件字节隔离测试）。
 
 ## 当前阶段
 
-**阶段：S0–S9 全部完成；本会话完成品牌统一（LANChat-Next / 0.2.0-beta.1 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。公开发布仍被 LICENSE 版权人未确认阻断（不影响本地开发）。**
+**阶段：S0–S9 全部完成；完成品牌统一（LANChat-Next / 0.2.0-beta.2 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。许可证事项已解决（`LICENSE` 已落盘，见 `docs/LICENSE_STATUS.md`），不再是发布阻断项。**
 
 ### 2026-12-09 本会话进展（HISTORY）
 
 - **【本轮·Android 身份对齐 + 版本升至 0.2.0-beta.2】** 承接上一版 `0.2.0-beta.1`，将 Android 工程标识从 `com.lanchat.app` 全面对齐到 `com.lanchat.next`（与 `tauri.conf.json` 的 identifier 一致）：`build.gradle.kts` 的 `namespace` / `applicationId`；三个 Kotlin 类由 `java/com/lanchat/app/` 移至 `java/com/lanchat/next/`（package 声明、广播 action `com.lanchat.next.SHARE_RECEIVED`、MainActivity className 比较、FdContentProvider 的 content URI 注释）；`proguard-rules.pro` 三条 keep 规则；Rust JNI 导出 `Java_com_lanchat_next_{FdContentProvider_nativeGetClonedFd,FdContentProvider_nativeGetFileSize,MainActivity_nativeOnSafFileSelected}`；`commands.rs` 的 `content://com.lanchat.next.fdprovider/...`；`config_file.rs` / `db.rs` 的数据目录 join 与注释。新增 `res/xml/network_security_config.xml`（仅放行 loopback `127.0.0.1` / `localhost` 明文），`AndroidManifest.xml` 以 `android:networkSecurityConfig` 替换 `android:usesCleartextTraffic="true"`（权限、ShareActivity、两个 provider 均保持不变），因对等流量已是 HTTPS/WSS+mTLS，OS 层禁止 LAN 明文、保留 `ui.js` 的 loopback 缩略图端点。新增 `app/tauri.properties`（`versionCode=1`、`versionName=0.2.0-beta.2`）。版本由 `0.2.0-beta.1` 升至 `0.2.0-beta.2`，同步 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`README.md`、`README_CN.md`、`AGENTS.md`、`docs/BUILD.md`、`docs/RELEASE_VERIFICATION.md`。本轮按要求未运行 cargo / build / tests。
-- **【本轮·许可证证据】** 新建 `docs/LICENSE_EVIDENCE.md`：记录上游 MIT 授权的可复现证据（merge-base 基线提交 `95a645c90823c20d64e68044dc441ee3a7a9705d`，作者 `夜未央，天将亮 <67049883+cap153@users.noreply.github.com>`，2026-09-11；该提交 `README.md` / `README_CN.md` 的 License 段逐字为 `MIT License`；当前 `README_CN.md:317-319` 仍保留）。预备了完整 MIT 正文草稿（唯一占位行为版权人/年份）与上游致谢文本。**不认定、不编造版权行**：根目录 `LICENSE` 仍待项目所有者确认 `Copyright (c) <年份> <版权人>` 后方可落盘；依据用户指示，GitHub `license=null` 不作为「无授权」的唯一判据。
+- **【2026-12-09·许可证证据（HISTORY）】** 新建 `docs/LICENSE_EVIDENCE.md`：记录上游 MIT 授权的可复现证据（merge-base 基线提交 `95a645c90823c20d64e68044dc441ee3a7a9705d`，作者 `夜未央，天将亮 <67049883+cap153@users.noreply.github.com>`，2026-09-11；该提交 `README.md` / `README_CN.md` 的 License 段逐字为 `MIT License`，无版权行）。依据用户指示，GitHub `license=null` 不作为「无授权」的唯一判据，上游版权行从未被推定或编造。**2026-12-10 更新：项目所有者已授权新增改动署名，根目录 `LICENSE` 已落盘**（MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖新增改动；上游归属保留），详见 `docs/LICENSE_STATUS.md`。
 - **【本轮·第三方声明进入发布包】** 新建根目录 `THIRD_PARTY_NOTICES.md`（上游来源与致谢、5 个 MPL-2.0 包及许可链接、`r-efi` 三选一按 MIT/Apache、无强制 GPL/AGPL、`vscode.css` 配色参考说明、依赖清单生成命令）。`src-tauri/tauri.conf.json` 增 `bundle.resources: ["../THIRD_PARTY_NOTICES.md"]`；`.github/workflows/build.yml` 与 `release.yml` 的 Stage artifacts 增 `Copy-Item THIRD_PARTY_NOTICES.md`，release 摊平步骤对架构无关文件跳过重名冲突。已重建 ARM64 NSIS：产物 3,030,680 B，SHA-256 `73914351ccbe6c61e0348a6abf843b6bcfcea60443a861963aee1430607f1250`；`installer.nsi:399` 确认 `_up_\THIRD_PARTY_NOTICES.md`（3,341 B）随包安装、`lanchat-web.exe` 4,534,272 B（SHA-256 `739933e67bf2a9d0a45e53a5892da3537d0841f4f72099b27da23a919849ebac`）。
 - **【本轮·CI 门槛复核】** `build.yml` / `release.yml` 均以 `windows-x64`(x86_64-pc-windows-msvc) + `windows-arm64`(aarch64-pc-windows-msvc) 双架构 NSIS 构建；`release.yml` 依赖链 `audit → build(needs: audit) → release(needs: build)`，依赖审计失败即跳过构建与发布，满足「审计失败不继续发布」。
 - **【本轮关键修复】S8 文件 SHA-256 双重哈希缺陷（真实生产 bug）**：`src-tauri/src/file_integrity.rs::verify_sha256_file` 原实现把 `hasher.finalize()`（已是文件字节的 32 字节摘要）交给 `verify_sha256`，后者又哈希一次，实际比较的是 `SHA256(SHA256(file))`；结果凡是客户端声明 `sha256` 的上传一律返回 409 `sha256_mismatch` 并删除已收临时文件——**所有声明摘要的合法文件传输 100% 失败**。修复：直接 `data_encoding::HEXLOWER.encode(&hasher.finalize())` 与期望 hex 比对（保留大小写不敏感与非法 hex 拒绝）。新增回归 `verify_sha256_file_accepts_correct_digest` 与 `verify_sha256_file_is_not_double_hashed`（显式断言双重哈希值必须被拒），后者可防止此 bug 再次引入。
@@ -52,7 +52,7 @@
 | S6 | TLS（rustls mTLS + 指纹 pinning + HTTPS/WSS） | 已完成（ab15ef6） |
 | S7 | 文件传输授权绑定 | 已完成（3bd4918） |
 | S8 | 可靠性（发现/心跳/大文件/DB） | 已完成（710b248） |
-| S9 | 构建、CI、发布准备 | 已完成（build.yml/release.yml/android.yml 三平台矩阵+SBOM+SHA-256、RELEASE_VERIFICATION.md、登录口令入口修复+回归测试；未发布，待 LICENSE 版权人确认） |
+| S9 | 构建、CI、发布准备 | 已完成（build.yml/release.yml/android.yml 三平台矩阵+SBOM+SHA-256、RELEASE_VERIFICATION.md、登录口令入口修复+回归测试；LICENSE 已落盘，不再是阻断项） |
 
 ## 已完成
 
@@ -117,12 +117,12 @@
 - Web：`cd src-tauri && cargo build --release --bin lanchat-web --features web --no-default-features`
 - ARM64：`cd src-tauri && cargo tauri build --target aarch64-pc-windows-msvc --bundles nsis`
 - 质量门禁现况：fmt 干净 / clippy 干净（desktop + web 双配置）/ test 111 passed（不再是基线 191 diff / 19 告警 / 0 用例）。
-- **下一步恢复点**：本地开发已完备，仅剩公开分发前的人工事项（见 docs/RELEASE_VERIFICATION.md 与 release.yml 顶部）：① 确认 LICENSE 版权人并补 LICENSE 文件；② 重跑 `cargo audit`（S6 改了 Cargo.toml：x509-parser 提为正式依赖、reqwest 切 rustls-tls）；③ 配置 CI secret（ANDROID_KEYSTORE_B64/ANDROID_STOREPASS/ANDROID_KEYPASS/ANDROID_KEY_ALIAS）并首次在 GitHub Actions 上跑通 Win x64 / Linux / Android 交叉构建；④ Windows 代码签名证书（SmartScreen）。上述均不影响本地构建与使用。
+- **下一步恢复点**：本地开发已完备，LICENSE 事项已解决（见 docs/LICENSE_STATUS.md）。剩余人工事项（见 docs/RELEASE_VERIFICATION.md）：① 重跑 `cargo audit`（S6 改了 Cargo.toml：x509-parser 提为正式依赖、reqwest 切 rustls-tls）；② 配置 CI secret（ANDROID_KEYSTORE_B64/ANDROID_STOREPASS/ANDROID_KEYPASS/ANDROID_KEY_ALIAS）并首次在 GitHub Actions 上跑通 Win x64 / Linux / Android 交叉构建；③ Windows 代码签名证书（SmartScreen）。上述均不影响本地构建与使用。
 - **已知限制（web 模式）**：浏览器无法提供 mTLS 客户端证书，`src/js/api.js` 中 `http://` 直连 peer 口（api.js:528/582/998/1011）在 S6 后不可用；桌面端走 Tauri IPC/WS 后端 HTTPS 路径正常。`apiRequestFile`（api.js:1008）当前无调用点。
 
 ## 开放决策（来自 AGENTS.md / DEVELOPMENT_PLAN.md）
 
-1. LICENSE 版权人未确认——`docs/LICENSE_STATUS.md` 已核查，**不得**代填 Copyright，公开发布阻断项，不影响本地开发。
+1. ~~LICENSE 版权人~~（已解决 2026-12-10）：上游 README 声明 MIT 但无具体版权行；根目录 `LICENSE` 已落盘（MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖 LANChat-Next 新增改动，上游 cap153 代码版权与提交历史保留），不再是发布阻断项。见 `docs/LICENSE_STATUS.md`。
 2. v1 心跳兼容——已决定不兼容（S4 已落实）。
 3. TLS 落地阶段——当前排 S6（P0 止血之后）。
 

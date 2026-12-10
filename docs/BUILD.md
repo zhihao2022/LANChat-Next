@@ -2,7 +2,7 @@
 
 本文档说明如何从源码构建 LANChat 的三种形态，以及哪些结论来自本机实测、哪些仍需 CI 验证。
 
-> ⚠️ **构建产物暂不建议日常使用。** P0-1 ~ P0-7 与 S0~S7 安全加固已完成（96 项测试通过），但 S8 可靠性改造与 S9 发布验证仍在进行，正式发布前还须确认 LICENSE 版权人。产物请仅在隔离网络做功能验证，不要对外分发。见 [PROGRESS.md](PROGRESS.md)、[P0_REVIEW.md](P0_REVIEW.md)。
+> ⚠️ **构建产物暂不建议日常使用。** P0-1 ~ P0-7 与 S0~S7 安全加固已完成，S8 可靠性改造与 S9 发布准备已完成；LICENSE 事项已解决（见 [LICENSE_STATUS.md](LICENSE_STATUS.md)），不再是发布阻断项。由于尚未完成两台真机 GUI 的完整文件传输验证，产物请仅在隔离网络做功能验证，不要作为正式版对外分发。见 [PROGRESS.md](PROGRESS.md)、[P0_REVIEW.md](P0_REVIEW.md)。
 
 ## 1. 构建目标
 
@@ -203,7 +203,7 @@ cargo test
 
 ```powershell
 # Windows
-Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.2_arm64-setup.exe
+Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.3_arm64-setup.exe
 ```
 
 ```bash
@@ -211,4 +211,4 @@ Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.2_arm64-setup.exe
 sha256sum -c SHA256SUMS.txt
 ```
 
-发布前必须解除 [LICENSE_STATUS.md](LICENSE_STATUS.md) 记录的版权阻断项。
+LICENSE 事项已解决（见 [LICENSE_STATUS.md](LICENSE_STATUS.md)、[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)），不再是发布阻断项。

@@ -1,14 +1,11 @@
 # LANChat-Next —— 预发布（tag 触发）
 #
-# ⚠️ 发布前阻断项：LICENSE 版权人未确认（见 docs/LICENSE_STATUS.md）。
-#    在本仓库所有者确认版权归属并补齐 LICENSE 之前，不要创建正式 tag、
-#    不要把本工作流产出的产物对外分发。本文件先准备好，实际发布由所有者决定。
-#
 # 触发方式：
-#   - push 形如 v0.2.0-beta.2 的 tag
+#   - push 形如 v0.2.0-beta.3 的 tag
 #   - 或 workflow_dispatch（指定已存在的 tag；留空则只构建、不发布）
 #
-# 发布门槛：依赖审计通过 + Windows x64 / ARM64 NSIS 构建成功 + Android ARM64 签名 APK 构建成功。
+# 发布门槛：依赖审计通过 + Windows x64 / ARM64 NSIS 构建成功 + Android ARM64 签名 APK 构建成功
+#            + Android 模拟器运行冒烟测试通过（失败则阻断发布）。
 # Linux / MSI 暂不作为发布门槛。
 
 name: Release
@@ -19,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已存在的 tag（例如 v0.2.0-beta.2）。留空则只构建、不发布 Release。'
+        description: '已存在的 tag（例如 v0.2.0-beta.3）。留空则只构建、不发布 Release。'
         required: false
         type: string
 
@@ -55,6 +52,14 @@ jobs:
     name: android (aarch64 signed APK)
     needs: audit
     uses: ./.github/workflows/android.yml
+    secrets: inherit
+
+  # Android 运行时门禁：x86_64 模拟器真实启动冒烟测试，失败则阻断发布。
+  # 无 continue-on-error、无 skip；x86_64 测试 APK 用 CI 现场 debug keystore 签名。
+  android-runtime-test:
+    name: android runtime test (x86_64 emulator)
+    needs: [audit]
+    uses: ./.github/workflows/android-emulator.yml
     secrets: inherit
 
   build:
@@ -148,7 +153,7 @@ jobs:
 
   release:
     name: publish pre-release
-    needs: [build, android]
+    needs: [build, android, android-runtime-test]
     runs-on: ubuntu-latest
     # 手动触发且未填 tag 时只构建、不发布
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -202,7 +207,7 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## LANChat-Next 0.2.0-beta.2（预发布）
+            ## LANChat-Next 0.2.0-beta.3（预发布）
 
             首个公开预发布。加固内容：Ed25519 设备身份 + TOFU 信任 + UDP v2 心跳验签/防重放、
             控制面/对等面分离 + WS 签名认证 + 会话 Cookie、rustls HTTPS/WSS + mTLS + SPKI pinning、
@@ -212,16 +217,16 @@ jobs:
 
             | 架构 | 安装包 |
             | --- | --- |
-            | Windows x64 | `LANChat-Next_0.2.0-beta.2_x64-setup.exe` |
-            | Windows ARM64 | `LANChat-Next_0.2.0-beta.2_arm64-setup.exe` |
-            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.2_arm64.apk` |
+            | Windows x64 | `LANChat-Next_0.2.0-beta.3_x64-setup.exe` |
+            | Windows ARM64 | `LANChat-Next_0.2.0-beta.3_arm64-setup.exe` |
+            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.3_arm64.apk` |
 
             校验：见 `SHA256SUMS.txt`，Windows 下运行
             `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 比对。
 
             Android APK 使用仓库 Secret 中的发布密钥签名（非 debug 签名），仅含 arm64-v8a 原生库；
             签名证书指纹见 `APKSIGNER_VERIFY.txt`。安装方式：
-            `adb install LANChat-Next_0.2.0-beta.2_arm64.apk`，或把 APK 复制到手机后点击安装
+            `adb install LANChat-Next_0.2.0-beta.3_arm64.apk`，或把 APK 复制到手机后点击安装
             （需在系统设置中允许安装未知来源应用）。
 
             ### 已知限制
@@ -229,7 +234,7 @@ jobs:
             - **安装包未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
             - **Web 模式（浏览器）发送文件不可用**：浏览器无法提供 mTLS 客户端证书，不能直连对端 mTLS 端口。请使用桌面端 / Android 发送文件。
             - **Android ↔ Windows 真机互联验证进行中（pending real-device verification）**：发布时维护者尚未完成两台真机（Android 与 Windows）之间的完整文件传输验证，不宣称已通过；后续以实际设备验证为准。
-            - 本版本为 beta，仅建议在隔离局域网内验证；请在确认 LICENSE 版权归属后再考虑正式分发。
+            - 本版本为 beta，仅建议在隔离局域网内验证；许可证事项已解决（见 LICENSE 与 THIRD_PARTY_NOTICES.md）。
             - Linux / MSI 不在本次发布门槛内。
 
             ### 来源
@@ -243,12 +248,11 @@ jobs:
 # 维护者备忘
 #
 # 1. 发布前检查清单（顺序不能颠倒）：
-#    a. 确认 LICENSE 版权人并补齐 LICENSE（docs/LICENSE_STATUS.md）—— 未解决前不要分发
-#    b. src-tauri/Cargo.toml 与 src-tauri/tauri.conf.json 两处 version 同步
-#    c. docs/PROGRESS.md 的修复状态
-#    d. 依赖审计（cargo audit）通过、Windows 双架构 NSIS 构建成功、Android ARM64 签名 APK 构建成功
-#    e. 核对 SHA256SUMS.txt 齐全
-#    f. 真机验证清单见 docs/RELEASE_VERIFICATION.md
+#    a. src-tauri/Cargo.toml、src-tauri/tauri.conf.json、src-tauri/gen/android/app/tauri.properties 三处 version/versionName 同步，Android versionCode 递增
+#    b. docs/PROGRESS.md 的修复状态
+#    c. 依赖审计（cargo audit）通过、Windows 双架构 NSIS 构建成功、Android ARM64 签名 APK 构建成功、Android 模拟器运行测试通过
+#    d. 核对 SHA256SUMS.txt 齐全
+#    e. 真机验证清单见 docs/RELEASE_VERIFICATION.md
 #
 # 2. 不向上游（https://github.com/cap153/LANChat）发 PR，本仓库是独立发布的下游 fork。
 # 3. 签名：Windows 安装包未做代码签名（独立议题）；Android APK 已用仓库 Secret 中的发布密钥签名，
