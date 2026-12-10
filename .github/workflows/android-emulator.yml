@@ -61,7 +61,14 @@ jobs:
           set -euo pipefail
           test -d "$ANDROID_HOME" || { echo "ERROR: pre-installed Android SDK not found at $ANDROID_HOME" >&2; exit 1; }
           test -e /dev/kvm || { echo "ERROR: /dev/kvm missing; hardware-accelerated emulator unavailable on this runner" >&2; exit 1; }
-          echo "Using SDK at $ANDROID_HOME with KVM acceleration"
+          # reactivecircus/android-emulator-runner 的 auto 检测用 accessSync(/dev/kvm, R_OK|W_OK)
+          # 判断能否硬件加速；GitHub Runner 上 /dev/kvm 默认仅 kvm 组可写，runner 用户不在该组，
+          # 导致 auto 判定为 "无硬件加速" 并加上 -accel off。新版 emulator 拒绝纯软件 CPU
+          # 模拟（-accel off）而直接退出——此前一次门禁就是这样卡在 "Timeout waiting for
+          # emulator to boot"。这里显式放开 /dev/kvm 读写并将本 job 固定为硬件加速。
+          sudo chmod a+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm || { echo "ERROR: /dev/kvm not readable/writable after chmod" >&2; exit 1; }
+          echo "Using SDK at $ANDROID_HOME with KVM acceleration (/dev/kvm is RW)"
 
       - name: Install Android NDK / cmake / platform / build-tools
         run: |
@@ -163,6 +170,11 @@ jobs:
           ndk: 26.1.10909125
           cmake: '3.22.1'
           disable-animations: true
+          # 显式使用 KVM 硬件加速（上一步已 chmod /dev/kvm 为可读写）。auto 会因
+          # runner 用户不在 kvm 组而误判为无硬件加速，加上 -accel off 导致新版
+          # emulator 直接拒绝启动（Software CPU emulation not supported）。
+          disable-linux-hw-accel: false
+          emulator-boot-timeout: 1200
           script: bash "$GITHUB_WORKSPACE/scripts/android-emulator-smoke.sh"
 
       - name: Upload runtime smoke diagnostics
