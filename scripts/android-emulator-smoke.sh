@@ -28,11 +28,17 @@ GMS_KILL_RETRIES=1
 mkdir -p "$ART"
 
 # ---------------------------------------------------------------------------
-# 致命日志模式清单（大小写不敏感匹配）。为避免误报，"abort" 只在 abort() 形式
-# 匹配；PANIC 作为崩溃标记保留。若将来出现良性日志触发，请在此清单上做精确化，
+# 致命日志模式清单（大小写不敏感匹配）。只用高置信度崩溃标记：
+#  - Java/Kotlin 致命异常：FATAL EXCEPTION / E AndroidRuntime:
+#  - JNI 加载失败：UnsatisfiedLinkError
+#  - Rust panic：panicked at / thread 'main' panicked / Rust panic
+#  - native crash：F DEBUG（tombstone 头）/ libc: Fatal signal / SIGSEGV / SIGABRT
+# 刻意移除宽泛的 java\.lang\. / AndroidRuntime / kotlin\. / PANIC：它们会匹配
+# system_server、GMS、StrictMode 以及我们主动调用的 monkey/uiautomator 正常启动
+# 日志，曾在本门禁造成 727 条误报。若将来出现良性日志触发，请精确化清单，
 # 不要删除整类检查。
 # ---------------------------------------------------------------------------
-FATAL_PATTERN='FATAL EXCEPTION|AndroidRuntime|java\.lang\.|kotlin\.|UnsatisfiedLinkError|panicked at|thread .main. panicked|Rust panic|PANIC|F DEBUG|signal 11|SIGSEGV|SIGABRT|libc: Fatal signal|abort\(\)'
+FATAL_PATTERN='FATAL EXCEPTION|E AndroidRuntime:|UnsatisfiedLinkError|panicked at|thread .main. panicked|Rust panic|F DEBUG|libc: Fatal signal|SIGSEGV|SIGABRT|abort\(\)'
 
 info() { echo "[smoke] $*"; }
 pass() { echo "SMOKE PASS: $*"; }
