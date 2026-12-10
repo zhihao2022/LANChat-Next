@@ -22,8 +22,11 @@ ART="${SMOKE_ARTIFACTS:-android-smoke-artifacts}"
 ALIVE_SECONDS="${ALIVE_SECONDS:-45}"
 # 模拟器环境噪声兜底：GMS 被 lmkd 强杀时，Android 会连带杀死依赖其
 # FontsProvider 的应用（WebView 的 downloadable fonts）。允许在 *精确匹配*
-# 该 logcat 签名时重启一次；命中真实崩溃仍一律失败（见 assert_alive_for）。
-GMS_KILL_RETRIES=1
+# 该 logcat 签名时重启；命中真实崩溃仍一律失败（见 assert_alive_for /
+# ensure_foreground）。该连带 kill 可能在冒烟序列的任意时刻发生（曾发生在
+# 存活窗口刚结束、UI dump 之前），因此除存活窗口外，每个依赖前台的断言前
+# 都要调用 ensure_foreground。
+GMS_KILL_RETRIES=2
 
 mkdir -p "$ART"
 
@@ -135,6 +138,61 @@ launch_app() {
   adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > "$ART/monkey-launch.txt" 2>&1
 }
 
+# 应用当前是否处于前台：进程存活且 resumed activity / 窗口焦点属于本包。
+# 两种 dumpsys 来源任一命中即可，兼容不同 Android 版本与 ROM 输出差异。
+app_in_foreground() {
+  local pid lines
+  pid="$(get_pid)"
+  [ -n "$pid" ] || return 1
+  lines="$(adb shell dumpsys activity activities 2>/dev/null \
+    | grep -iE 'mResumedActivity|topResumedActivity|ResumedActivity' || true)"
+  if [ -z "$lines" ]; then
+    lines="$(adb shell dumpsys window 2>/dev/null \
+      | grep -iE 'mCurrentFocus|mFocusedApp' || true)"
+  fi
+  printf '%s\n' "$lines" | grep -q "$PKG"
+}
+
+# 等待应用进入前台，最多 timeout 秒。
+wait_for_foreground() {
+  local timeout="$1"
+  local deadline=$((SECONDS + timeout))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if app_in_foreground; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# 在每个依赖前台的断言前调用：若应用因 GMS FontsProvider 连带 kill 掉出前台，
+# 则重启并等待前台恢复。仅精确匹配该 logcat 签名且尚有预算时才重启；真实
+# 崩溃不在此吞掉——后续 UI 断言仍会失败并阻断发布。
+ensure_foreground() {
+  local purpose="$1"
+  if wait_for_foreground 6; then
+    return 0
+  fi
+  if [ "$GMS_KILL_RETRIES" -gt 0 ] && adb logcat -d -t 400 2>/dev/null \
+      | grep -q 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc'; then
+    GMS_KILL_RETRIES=$((GMS_KILL_RETRIES - 1))
+    info "ENVIRONMENTAL KILL before $purpose: $PKG was killed as a GMS FontsProvider dependency (emulator artifact, not an app crash); relaunching (retries left: $GMS_KILL_RETRIES)"
+    launch_app
+    if ! wait_for_pid 30 >/dev/null; then
+      fail "$PKG did not come back after relaunch (before $purpose) following GMS environmental kill"
+    fi
+    if ! wait_for_foreground 20; then
+      fail "$PKG did not return to foreground after relaunch (before $purpose)"
+    fi
+    return 0
+  fi
+  # 无 GMS 签名：可能只是前台尚未就绪，再给一次自然等待；若仍不在前台，
+  # 由调用方随后的 UI 断言负责失败，不在这里静默跳过。
+  wait_for_foreground 12 || true
+  return 0
+}
+
 info "Waiting for emulator device"
 adb wait-for-device
 
@@ -191,6 +249,9 @@ pass "process stayed alive for ${ALIVE_SECONDS}s after launch"
 #    来源：src/index.html 顶部按钮与 src/js/ui.js 的 i18n 字典：
 #      zh: 设置 / 添加 / 主题      en: Settings / Add / Theme
 # ---------------------------------------------------------------------------
+# 存活窗口刚结束时 GMS 连带 kill 可能已把应用打回后台（曾致 UI dump 抓到
+# launcher）。dump 前确保应用在前台；真实崩溃仍由下述断言失败阻断。
+ensure_foreground "main UI dump"
 if ! dump_ui "$ART/uiautomator-main.xml"; then
   fail "uiautomator dump failed after 3 retries"
 fi
@@ -228,6 +289,12 @@ pass "force-stop + relaunch succeeded (pid $PID2 alive)"
 #    ui.js initSettings() 点击后显示 #settings-panel）。用 uiautomator bounds 定位
 #    并点击，再断言设置面板出现。若辅助功能未暴露该控件，按需求记为 MANUAL。
 # ---------------------------------------------------------------------------
+# 退出/重启之后再次确保前台，避免 GMS 连带 kill 在重启窗口内把应用打回后台。
+ensure_foreground "settings panel"
+# 重新 dump 主界面，确保用于定位设置按钮的 bounds 来自当前前台状态。
+if ! dump_ui "$ART/uiautomator-main.xml"; then
+  fail "uiautomator dump failed before settings interaction"
+fi
 SETTINGS_LINE=""
 if SETTINGS_LINE="$(grep -oE '<node[^>]*text="(设置|Settings)"[^>]*>' "$ART/uiautomator-main.xml" | sed -n '1p')"; then :; fi
 if [ -n "$SETTINGS_LINE" ]; then
