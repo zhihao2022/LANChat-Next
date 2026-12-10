@@ -96,9 +96,29 @@ jobs:
           fi
 
       # x86_64 测试 APK：与 release 的 aarch64 互不干扰，留在工作区但不上传发布。
+      # Gradle 会从 Maven Central 拉取 Kotlin 2.0.21 等依赖；共享 Runner 偶发 429
+      # Too Many Requests。Rust 编译结果已缓存，重试只需重跑 Gradle 解析，故加
+      # 三次退避重试，避免瞬时限流让整个门禁误判失败。
       - name: Build x86_64 test APK
         working-directory: src-tauri
-        run: cargo tauri android build --apk --target x86_64
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "::group::x86_64 APK build attempt ${attempt}/3"
+            if cargo tauri android build --apk --target x86_64; then
+              echo "::endgroup::"
+              echo "x86_64 APK build succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            echo "::endgroup::"
+            if [ "${attempt}" -lt 3 ]; then
+              delay=$((attempt * 30))
+              echo "Build failed; retrying in ${delay}s (transient Maven Central 429 is common on shared runners)..."
+              sleep "${delay}"
+            fi
+          done
+          echo "ERROR: x86_64 test APK build failed after 3 attempts" >&2
+          exit 1
 
       # 现场生成一次性 debug keystore 并签名。store/key 同口令，绕开 Java keytool
       # 对 PKCS12 忽略 -keypass 的行为（否则 apksigner --key-pass 会报 padding 错误）。
