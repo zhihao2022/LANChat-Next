@@ -66,7 +66,9 @@ get_pid() {
 
 # 等待进程出现，最多 timeout 秒；出现则回显 pid 并成功返回。
 wait_for_pid() {
-  local timeout="$1" deadline=$((SECONDS + timeout)) pid
+  local timeout="$1"
+  local deadline=$((SECONDS + timeout))
+  local pid
   while [ "$SECONDS" -lt "$deadline" ]; do
     pid="$(get_pid)"
     if [ -n "$pid" ]; then
@@ -80,7 +82,8 @@ wait_for_pid() {
 
 # 在 secs 秒内持续确认进程存活；一旦消失立即失败。
 assert_alive_for() {
-  local secs="$1" deadline=$((SECONDS + secs))
+  local secs="$1"
+  local deadline=$((SECONDS + secs))
   while [ "$SECONDS" -lt "$deadline" ]; do
     if [ -z "$(get_pid)" ]; then
       fail "process $PKG disappeared during the ${secs}s stability window"
