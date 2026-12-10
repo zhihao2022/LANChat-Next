@@ -36,6 +36,36 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  rust-tests:
+    name: rust regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: rust-tests
+
+      - name: Format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Clippy (desktop feature)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --features desktop -- -D warnings
+
+      - name: Unit tests (desktop feature)
+        working-directory: src-tauri
+        run: cargo test --all-targets --features desktop
+
   audit:
     name: dependency audit
     runs-on: ubuntu-latest
