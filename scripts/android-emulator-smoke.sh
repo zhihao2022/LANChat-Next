@@ -414,8 +414,24 @@ fi
 # 6. logcat 致命模式扫描
 # ---------------------------------------------------------------------------
 adb logcat -d > "$ART/logcat-final.txt" 2>&1
-if grep -iEq "$FATAL_PATTERN" "$ART/logcat-final.txt"; then
-  grep -iEn "$FATAL_PATTERN" "$ART/logcat-final.txt" > "$ART/fatal-matches.txt" 2>&1
+# 只扫描本应用进程的日志行（pid 校验 + 包名兜底）：uiautomator 自身进程
+# (UiAutomation) 的 accessibility 崩溃（Bad file descriptor，beta.5 发布
+# run 48728118752 实测）是测试工具故障而非应用缺陷，全量扫描会误报。
+# 本应用的 Java 致命异常、Rust panic、native crash 首行都带应用 pid，
+# 按 pid 过滤不放松任何本应用断言。
+APP_PID_RE=""
+for p in "${PID:-}" "${PID2:-}"; do
+  if [ -n "$p" ]; then
+    APP_PID_RE="${APP_PID_RE:+$APP_PID_RE|}$p"
+  fi
+done
+if [ -n "$APP_PID_RE" ]; then
+  grep -E "(^|[[:space:]])(${APP_PID_RE})[[:space:]]|${PKG}" "$ART/logcat-final.txt" > "$ART/logcat-app.txt" || true
+else
+  grep -E "${PKG}" "$ART/logcat-final.txt" > "$ART/logcat-app.txt" || true
+fi
+if grep -iEq "$FATAL_PATTERN" "$ART/logcat-app.txt"; then
+  grep -iEn "$FATAL_PATTERN" "$ART/logcat-app.txt" > "$ART/fatal-matches.txt" 2>&1
   echo "---- fatal logcat matches ----" >&2
   cat "$ART/fatal-matches.txt" >&2
   fail "fatal pattern found in logcat (see fatal-matches.txt)"
