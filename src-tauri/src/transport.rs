@@ -1506,18 +1506,18 @@ impl TransportManager {
                 self.fail_session(&session, "pc_missing").await;
                 return;
             };
-            match crate::p2p::selected_pair_info(&pc).await {
-                Some((lt, _, rt, _)) if lt == "relay" || rt == "relay" => {
+            let pair = crate::p2p::selected_pair_info(&pc).await;
+            if let Some((lt, _, rt, _)) = &pair {
+                if lt == "relay" || rt == "relay" {
                     self.fail_session(&session, "relay_path_detected").await;
                     return;
                 }
-                Some(_) => missing_rounds = 0,
-                None => {
-                    missing_rounds += 1;
-                    if missing_rounds >= 6 {
-                        self.fail_session(&session, "direct_path_lost").await;
-                        return;
-                    }
+                missing_rounds = 0;
+            } else {
+                missing_rounds += 1;
+                if missing_rounds >= 6 {
+                    self.fail_session(&session, "direct_path_lost").await;
+                    return;
                 }
             }
         }
