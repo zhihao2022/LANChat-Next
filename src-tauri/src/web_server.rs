@@ -1061,8 +1061,9 @@ async fn upload_to_receiver(
     let file_name = _file_name.to_string();
     let peer_addr = _receiver_addr.to_string();
 
-    // 分块上传到接收端
-    let chunk_size = std::cmp::min(file_size.max(50 * 1024 * 1024), 100 * 1024 * 1024);
+    // 分块上传到接收端。固定 50MB：必须小于接收端请求体上限（64MiB），
+    // 否则大分块会被限流层截断（连接中途关闭 → 发送失败）。
+    let chunk_size = 50 * 1024 * 1024;
     let total_chunks = file_size.div_ceil(chunk_size);
 
     let mut reader = tokio::io::BufReader::new(file);
@@ -1106,7 +1107,9 @@ async fn upload_to_receiver(
         .text("chunk_total", total_chunks.to_string())
         .text("sender_msg_id", _sender_msg_id.to_string())
         .text("resume", "true");
+    eprintln!("[S8] resume 探测发送中…");
     if let Ok(resp) = client.post(&upload_url).multipart(probe_form).send().await {
+        eprintln!("[S8] resume 探测响应: HTTP {}", resp.status());
         if let Ok(body) = resp.json::<serde_json::Value>().await {
             let received = body.get("received").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if received > 0 && received < file_size {
@@ -1121,6 +1124,7 @@ async fn upload_to_receiver(
         }
     }
 
+    eprintln!("[S8] resume 探测完成, offset={}", offset);
     let mut retries = 0usize;
     'upload: loop {
         if offset >= file_size {
@@ -1145,6 +1149,10 @@ async fn upload_to_receiver(
             break;
         }
         buf.truncate(bytes_read);
+        eprintln!(
+            "[S8] 分块 {} 读取完成 {} 字节, 开始发送",
+            chunk_index, bytes_read
+        );
 
         let speed_mb_s = if chunk_start > 0 {
             let elapsed = start_time.elapsed().as_secs_f64();
@@ -1231,7 +1239,7 @@ async fn upload_to_receiver(
             }
             Err(e) => {
                 eprintln!(
-                    "[S8] 分块 {} 发送失败: {}",
+                    "[S8] 分块 {} 发送失败: {:?}",
                     chunk_index.saturating_add(1),
                     e
                 );
@@ -2555,9 +2563,20 @@ async fn upload_file_http(
                 }
             }
             "chunk" => {
-                // 读取分块数据
+                // 读取分块数据（硬上限守卫：与对等面 64MiB 请求体限制对齐，
+                // 分块编码时请求头无 CL 也不能绕过内存上限）。
+                const MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
                 let mut data = Vec::new();
                 while let Ok(Some(chunk)) = field.chunk().await {
+                    if data.len() + chunk.len() > MAX_CHUNK_BYTES {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            Json(ErrorResponse {
+                                error: "分块超过大小上限".to_string(),
+                            }),
+                        )
+                            .into_response();
+                    }
                     data.extend_from_slice(&chunk);
                 }
                 chunk_data = Some(data);

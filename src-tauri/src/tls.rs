@@ -356,6 +356,10 @@ pub fn https_client_for(peer_addr: &str) -> Result<reqwest::Client, String> {
     let config = make_client_config(identity, expected)?;
     reqwest::Client::builder()
         .use_preconfigured_tls(config)
+        // 连接 15s / 整请求 600s 超时：避免对端无响应时无限挂起
+        // （发送失败最终以可读错误透传到界面）。
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| format!("构造 HTTPS 客户端失败: {e}"))
 }
@@ -398,6 +402,41 @@ pub async fn wss_connect(
         .await
         .map_err(|e| format!("WSS 升级失败: {e}"))?;
     Ok(ws)
+}
+
+/// 地址探测：向候选地址发起一次 mTLS 握手（证书 SPKI 必须等于期望 DID），
+/// 成功仅说明「持有该设备私钥的主机此刻在该地址」，供 discovery 在已知设备
+/// 换址时安全采纳新地址（见 discovery 的 Ignore 策略处理）。
+/// 不查 pin 表（新地址尚无 pin），期望 DID 由调用方显式传入。
+pub async fn probe_peer_identity(peer_addr: &str, expected_device_id: &str) -> Result<(), String> {
+    let identity =
+        crate::identity::global().ok_or_else(|| "设备身份尚未初始化，无法探测".to_string())?;
+    let config = make_client_config(identity, Some(expected_device_id.to_string()))?;
+    let tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(peer_addr),
+    )
+    .await
+    .map_err(|_| format!("TCP 连接 {peer_addr} 超时"))?
+    .map_err(|e| format!("TCP 连接 {peer_addr} 失败: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let server_name = rustls::pki_types::ServerName::try_from("lanchat.local")
+        .map_err(|e| format!("构造 TLS ServerName 失败: {e}"))?
+        .to_owned();
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        connector.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| format!("与 {peer_addr} 的探测握手超时"))?
+    .map_err(|e| format!("与 {peer_addr} 的探测握手失败: {e}"))?;
+    let negotiated = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+    if negotiated.as_deref() != Some(ALPN) {
+        return Err(format!(
+            "与 {peer_addr} 协商的 ALPN 不是 lanchat/2，拒绝采纳"
+        ));
+    }
+    Ok(())
 }
 
 /// 把 peer 地址转成 HTTPS URL（TLS 端口由心跳广播给出，地址里已经包含）。

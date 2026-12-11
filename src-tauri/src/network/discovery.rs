@@ -343,6 +343,77 @@ pub async fn start_announcing(
     }
 }
 
+/// 地址探测节流：同一 (did, candidate) 10 秒内只探测一次，防心跳周期
+/// (2s) 反复对不可达/伪造地址发起连接。
+fn address_probe_throttle_allows(key: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut m) = map.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if let Some(t) = m.get(key) {
+        if now.duration_since(*t) < Duration::from_secs(10) {
+            return false;
+        }
+    }
+    if m.len() > 1024 {
+        m.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+    }
+    m.insert(key.to_string(), now);
+    true
+}
+
+/// 对候选新地址做 mTLS 探测并在校验通过后采纳（见 handle_heartbeat 内说明）。
+fn spawn_address_probe(
+    did: String,
+    candidate: String,
+    name: String,
+    available_memory_mb: u64,
+    peer_manager: Arc<PeerManager>,
+    pool: sqlx::Pool<sqlx::Sqlite>,
+) {
+    let throttle_key = format!("{did}|{candidate}");
+    if !address_probe_throttle_allows(&throttle_key) {
+        return;
+    }
+    tokio::spawn(async move {
+        match crate::tls::probe_peer_identity(&candidate, &did).await {
+            Ok(()) => {
+                crate::tls::set_pin(&candidate, &did);
+                peer_manager.add_or_update_with_memory(
+                    did.clone(),
+                    name.clone(),
+                    candidate.clone(),
+                    available_memory_mb,
+                );
+                let _ = crate::db::save_or_update_user(
+                    &pool,
+                    did.clone(),
+                    name,
+                    candidate.clone(),
+                    false,
+                    available_memory_mb,
+                )
+                .await;
+                println!(
+                    "[discovery] 对端 {} 地址已更新为 {}（mTLS 探测校验通过）",
+                    did, candidate
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[discovery][WARN] 对端 {} 新地址 {} 探测失败: {}",
+                    did, candidate, e
+                );
+            }
+        }
+    });
+}
+
 /// 处理一条已验证心跳：写 TOFU、按策略采纳地址、入库、通知、必要时应答。
 ///
 /// 桌面版与 Web 版共用这一份实现，唯一的差异是 `app`（emit 与补发要带
@@ -424,6 +495,25 @@ async fn handle_heartbeat(
 
     if peer_addr.is_empty() {
         return;
+    }
+
+    // Ignore 策略的地址僵局修复：已知设备自旧地址持续以新源地址发来已验签
+    // 心跳时（DHCP 换址），旧地址已不可达，但直接采纳包内地址会被重放劫持。
+    // 改走异步 mTLS 探测：仅当新地址上的证书 SPKI 与已知 DID 一致（持有私钥）
+    // 才采纳新地址并更新 pin。重放旧包的攻击者没有私钥，探测必然失败。
+    // 不处理则旧地址被心跳无限续命、发送永远连向失效地址（实测故障）。
+    if policy == AddressPolicy::Ignore {
+        let candidate = format!("{}:{}", from_ip, hb.port);
+        if candidate != peer_addr && candidate.parse::<std::net::SocketAddr>().is_ok() {
+            spawn_address_probe(
+                hb.device_id.clone(),
+                candidate,
+                hb.name.clone(),
+                hb.available_memory_mb,
+                peer_manager.clone(),
+                pool.clone(),
+            );
+        }
     }
 
     // S6：为该地址固定心跳声明的 TLS 身份。后续 WSS / HTTPS 握手会用

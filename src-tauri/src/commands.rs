@@ -58,8 +58,10 @@ fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
         // 使用可用内存的 80%（大胆使用内存以获得更快的速度）
         let max_chunk_memory = available_memory * 80 / 100;
 
-        // 动态计算分块大小：使用可用内存的 80%，但限制在 [50MB, 500MB]
-        let chunk_size = max_chunk_memory.clamp(50 * 1024 * 1024, 500 * 1024 * 1024);
+        // 动态计算分块大小：使用可用内存的 80%，但上限 50MB。
+        // 上限必须与接收端请求体上限（64MiB）对齐：旧实现可发高达 500MB 的
+        // 单分块，beta.4 起被接收端限流截断，表现为连接中途断开、发送失败。
+        let chunk_size = max_chunk_memory.clamp(10 * 1024 * 1024, 50 * 1024 * 1024);
 
         println!(
             "[Command] 系统可用内存: {} MB",
@@ -79,9 +81,9 @@ fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
 
     #[cfg(not(feature = "desktop"))]
     {
-        // Web 端：使用保守的固定值
-        println!("[Command] Web 端使用固定分块大小: 100 MB");
-        100 * 1024 * 1024
+        // Web 端：固定 50MB（与接收端 64MiB 请求体上限对齐，见桌面分支说明）
+        println!("[Command] Web 端使用固定分块大小: 50 MB");
+        50 * 1024 * 1024
     }
 }
 
@@ -272,7 +274,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
                         let _ = crate::db::delete_message_by_id(&pool, id).await;
                     });
                 }
-                format!("上传分块失败: {}", e)
+                format!("上传分块失败: {}", describe_reqwest_error(&e))
             })?;
 
         if !response.status().is_success() {
@@ -498,6 +500,20 @@ pub async fn update_my_name(state: State<'_, DbState>, new_name: String) -> Resu
 
     // 返回更新后的名字
     Ok(new_name)
+}
+
+/// reqwest 错误详情：顶层 Display 只有 "error sending request for url (...)"，
+/// 真正原因（握手被拒/连接拒绝/超时）在 source 链里。拼出可读全链便于诊断
+/// 与用户反馈（例如 pin 不匹配时 source 会指出证书校验失败）。
+fn describe_reqwest_error(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut s = format!("{e}");
+    let mut src = e.source();
+    while let Some(s2) = src {
+        s += &format!(": {s2}");
+        src = s2.source();
+    }
+    s
 }
 
 /// 文件传输信任门禁：目标设备须为用户已确认的 Trusted（TOFU 未确认、
@@ -788,7 +804,15 @@ pub async fn send_file(
                     true
                 }
             }
-            Err(_) => true, // 连不上时默认 ON（保底走现有上传流程）
+            Err(e) => {
+                // 探测失败不阻断发送（按开启处理），但把原因记进日志：
+                // 握手/pin 类失败会在后续上传以同样的连接错误复现。
+                eprintln!(
+                    "[Command] auto_download 探测失败（按开启处理）: {}",
+                    describe_reqwest_error(&e)
+                );
+                true
+            }
         }
     };
 

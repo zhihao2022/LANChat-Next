@@ -19,6 +19,15 @@
 - **验证状态（用户确认，不重复测试）**：Windows ARM64 真机安装及运行正常；Android ARM64 真机运行正常；Windows ↔ Android 完整通信由维护者完成验证。本地门禁：`cargo fmt --check` 干净、clippy(desktop) `-D warnings` 干净、`cargo test --features web` **123 passed**（新增 pin fail-closed/过期证书/签名 DID/Trusted 门禁/地址校验等回归）；desktop 全量测试以 CI（ubuntu）为准（本机 desktop 测试二进制有既有 DLL 入口点问题）。Release 门禁链：audit + rust-tests + Windows 双架构 + Android 签名 APK + 模拟器冒烟全绿后自动发布 v0.2.0-beta.4 Pre-release。
 - **残余风险（已评估接受）**：Android FD 来源无登记表（Kotlin 直接注入 fd 全局变量，完全防伪造需原生侧注册改造；现已加 fd≥3 守卫，威胁需 WebView 脚本执行，本轮无可达 XSS 链）；内部对等端口对本机进程的广播订阅（文件端点已由签名头关闭，WS 订阅对纯本机连接保留）；Windows 身份文件依赖 `%APPDATA%` 默认 ACL（自定义共享目录请勿存放）；UI 面 Host 白名单已加，但回环自动下发 Cookie 的设计对同机进程仍开放（单用户本机模型）。详见最终报告。
 
+### 2026-12-11 beta.4 传输回归深度修复（beta.6，本地双实例实测）
+
+- **用户实测 beta.5 仍发送失败**（`error sending request for url (https://…/api/upload)`，错误链已可读）。按用户要求在本地起两个 `lanchat-web` 实例端到端复现，定位三处 beta.4 引入/暴露的传输缺陷：
+  1. **分块尺寸与接收上限不匹配**：beta.4 给对等面加了 64MiB 请求体上限，但桌面发送端单块可达 500MB、Web 发送端 100MB，超限请求被限流层截断并关连接，客户端报 `error sending request`。修复：两条发送路径分块统一上限 50MiB，接收端保留 64MiB 并加分块硬上限守卫，reqwest 客户端加连接/请求超时并透出错误源链。
+  2. **代理响应头丢失结尾 CRLF**：逐请求转发时响应头行转发漏了终止空行，keep-alive 连接上客户端永远等不到头结束（探测/多分块挂死，复现时发送任务无任何后续日志）。修复：转发时补 `\r\n` 并 flush；代理集成测试新增严格断言（两条响应均须 `\r\n\r\n` 结束）。此前 1.5MB 单块「成功」实为文件先落盘、发送端在错误重试中，断言缺失掩盖了此 bug。
+  3. **已知设备换址僵局**：地址采纳 Ignore 策略 + 心跳按旧地址续命，设备换 IP/端口后旧地址永不更新、发送永远连旧地址。修复：Ignore 且候选地址变化时异步做 mTLS 探测（显式期望 DID、证书校验通过才采纳并更新 pin/落库，10 秒节流）；重放旧包无私钥必然探测失败。
+- **实测验证（本地双实例，非模拟器）**：发现→双向确认信任→手动下载全链路；150MB 文件三分块传输 SHA-256 逐字节一致；接收端改端口重启后发送端自动采纳新地址并再次传输成功（脚本保留在本机 `%TEMP%\opencode\e2e_test2.ps1`，核心链路同桌面/移动端共用的 web_server/tls_proxy 代码）。fmt/clippy 干净、web 测试 128 passed。
+- 升版 `0.2.0-beta.6`（Android versionCode 5，与 beta.4/5 同签名可覆盖升级）。
+
 ### 2026-12-11 beta.4 文件发送回归修复（beta.5）
 
 - **用户实测发现 beta.4 文件发送故障**：选择文件发送后界面没有发送记录，随后弹「文件发送失败: 发送失败: undefined」。根因：beta.4 的 Trusted 门禁在后端拒绝未确认对端（按设计），错误字符串经 Tauri invoke 以纯字符串形式拒绝，前端 `api.js` 按 `e.message` 取值得到 `undefined` 再抛出，UI 层同样拼 `e.message`，最终只剩乱码且无确认引导。另发现本机设备指纹无展示入口，无法与对端徽章互相比对。

@@ -216,8 +216,12 @@ where
                 break 'outer;
             };
             let st = status_of(&lines);
+            // read_head 不包含结尾空行，转发时必须补上 \r\n，
+            // 否则客户端 HTTP 解析器永远等不到头结束（keep-alive 死锁）。
+            let mut resp_head = lines.concat();
+            resp_head.extend_from_slice(b"\r\n");
             client_write
-                .write_all(&lines.concat())
+                .write_all(&resp_head)
                 .await
                 .map_err(|e| format!("写回响应头失败: {e}"))?;
             if st == 101 {
@@ -236,6 +240,17 @@ where
         let resp_close = head_wants_close(&resp_lines);
         let framing = parse_framing(&resp_lines, true, status)?;
         let close_delimited = forward_body(&mut upstream_buf, &mut client_write, framing).await?;
+        // 关键：写完响应后必须 flush。rustls 小记录可能滞留在内部缓冲，
+        // 不 flush 时对端收不到响应头/体，keep-alive 连接上双方互相等待
+        // （发送端无超时则无限挂起，接收端代理停在读下一请求头）。
+        client_write
+            .flush()
+            .await
+            .map_err(|e| format!("刷新响应失败: {e}"))?;
+        upstream_write
+            .flush()
+            .await
+            .map_err(|e| format!("刷新请求失败: {e}"))?;
         if close_delimited || req_close || resp_close {
             break 'outer;
         }
@@ -246,7 +261,7 @@ where
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
     None,
     Length(u64),
@@ -664,6 +679,11 @@ mod tests {
             resp_text.matches("200 OK").count(),
             2,
             "应收到两条响应: {resp_text}"
+        );
+        assert_eq!(
+            resp_text.matches("\r\n\r\nok").count(),
+            2,
+            "每条响应头必须以空行正确结束（回归: 代理曾丢失结尾 CRLF 致 keep-alive 死锁）"
         );
         drop(client_peer);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy).await;

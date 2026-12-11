@@ -8,16 +8,16 @@
 
 - [x] LICENSE 事项已解决：根目录 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`）已落盘，上游归属与第三方声明见 `THIRD_PARTY_NOTICES.md`（见 `docs/LICENSE_STATUS.md`）。**不再是发布阻断项。**
 - [x] `cargo audit` 通过（beta.4 复核：quinn/webpki-roots/rustix 已兼容升级消除，剩余 6 条例外见 `docs/AUDIT_EXCEPTIONS.md`；`build.yml`/`release.yml` 同口径）。
-- [ ] `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处版本一致（当前 `0.2.0-beta.5`，Android `versionCode=4`），与拟发布 tag（如 `v0.2.0-beta.5`）一致。
+- [ ] `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处版本一致（当前 `0.2.0-beta.6`，Android `versionCode=5`），与拟发布 tag（如 `v0.2.0-beta.6`）一致。
 - [ ] `docs/PROGRESS.md` 状态与实际一致；工作流中的维护者备忘已核对。
 
 ## 1. Windows ARM64 真机验证（本机为 Windows on ARM64，可原生验证）
 
-安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.5_arm64-setup.exe`（beta.4 发布门槛为 NSIS；MSI 不在门槛内）。安装后在隔离局域网用两台设备验证：
+安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.6_arm64-setup.exe`（beta.4 发布门槛为 NSIS；MSI 不在门槛内）。安装后在隔离局域网用两台设备验证：
 
 | # | 项目 | 验证点 | 结果 |
 |---|---|---|---|
-| 1 | 启动 | NSIS 安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.5` | ☐ |
+| 1 | 启动 | NSIS 安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.6` | ☐ |
 | 2 | WebView2 | 界面完整渲染、无白屏、字体/图标正常（ARM64 WebView2 需为 ARM64 版本） | ☐ |
 | 3 | UDP 发现 | 同一 /24 子网的两台设备互相发现；跨网段/热点网段兜底；关防火墙后仍可发现；30% 模拟丢包下 60s 内不掉线 | ☐ |
 | 4 | 心跳容错 | 单包丢失/乱序不误判离线；连续静默 ≥6s 才置灰；重启对端后自动恢复在线 | ☐ |
@@ -108,7 +108,7 @@ adb logcat -d -v threadtime | Select-String -Pattern 'lanchat|AndroidRuntime|FAT
 
 # 2) 安装 beta.4（签名密钥已轮换：不可覆盖 beta.1-beta.3，须先卸载旧版；
 #    下方命令适用于 beta.4 之后的同签名覆盖升级）
-adb install -r LANChat-Next_0.2.0-beta.5_arm64.apk
+adb install -r LANChat-Next_0.2.0-beta.6_arm64.apk
 
 # 3) 启动 + 进程存活 + 界面状态
 adb logcat -c

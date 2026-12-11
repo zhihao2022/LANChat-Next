@@ -1,7 +1,7 @@
 # LANChat-Next —— 预发布（tag 触发）
 #
 # 触发方式：
-#   - push 形如 v0.2.0-beta.5 的 tag
+#   - push 形如 v0.2.0-beta.6 的 tag
 #   - 或 workflow_dispatch（指定已存在的 tag；留空则只构建、不发布）
 #
 # 发布门槛：Rust 回归测试（fmt/clippy/test）+ 依赖审计通过 + Windows x64 / ARM64 NSIS
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已存在的 tag（例如 v0.2.0-beta.5）。留空则只构建、不发布 Release。'
+        description: '已存在的 tag（例如 v0.2.0-beta.6）。留空则只构建、不发布 Release。'
         required: false
         type: string
 
@@ -244,15 +244,24 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## LANChat-Next 0.2.0-beta.5（预发布）
+            ## LANChat-Next 0.2.0-beta.6（预发布）
 
-            beta.4 之后的修复发布。安全基线不变：Ed25519 设备身份 + TOFU 信任 +
+            beta.5 之后的修复发布。安全基线不变：Ed25519 设备身份 + TOFU 信任 +
             UDP v2 心跳验签/防重放、控制面/对等面分离 + WS 签名认证 + 会话 Cookie、
             rustls HTTPS/WSS + mTLS + SPKI pinning、文件传输授权绑定、
             路径/文件名净化、XSS 防护、可靠性（心跳容错/广播退避/DB 迁移/断点续传）。
 
             ### 本版变更
 
+            - **文件传输回归修复（beta.4 引入，本地双实例实测定位）**：① beta.4 新增的
+              64MiB 请求体上限会截断发送端更大的分块（桌面端可达 500MB 单块），连接中途
+              关闭表现为「error sending request」；现发送端分块统一上限 50MiB，与接收端
+              上限对齐，接收端另加分块硬上限守卫。② mTLS 代理转发响应头时丢失结尾空行，
+              keep-alive 连接上双方死锁（探测/多分块挂起）；现补齐终止 CRLF 并 flush，
+              代理集成测试新增严格断言。③ 已知设备更换 IP/端口后地址采纳僵局（旧地址被
+              心跳无限续命、发送永远连旧地址）；现经 mTLS 探测校验（证书与已知 DID 一致）
+              后安全采纳新地址。以上均经本地双实例端到端验证：150MB 多分块传输字节一致、
+              对端换端口后自动采纳并传通。beta.5 的错误透传与发送前确认保留。
             - **文件发送体验修复（beta.4 回归）**：beta.4 起文件发送要求对端已确认，
               未确认时后端拒绝但前端错误信息显示为 `undefined` 且无确认引导
               （表现为选择文件后界面无变化）。beta.5 发送前先弹窗展示对方指纹并
@@ -263,7 +272,7 @@ jobs:
               beta.4 使用离线生成的新发布密钥签名（证书 SHA-256
               `0473ad75d28ce10ec0272d4cbd3ef9e1119f4de4e5912d7b1436b668dd54a4ba`，
               见 `docs/ANDROID_SIGNING.md`）。**beta.4 起无法覆盖安装 beta.1–beta.3**
-              （beta.5 与 beta.4 同签名，可直接覆盖升级）；从 beta.1–beta.3 升级请先卸载。本地身份与聊天记录将丢失。
+              （beta.6 与 beta.4/beta.5 同签名，可直接覆盖升级）；从 beta.1–beta.3 升级请先卸载。本地身份与聊天记录将丢失。
             - **CI 模拟器门禁修复**：此前失败（run 48706525490）系模拟器 Pixel
               Launcher ANR 系统对话框遮挡 UI 层级（应用进程存活且界面已渲染，
               非应用崩溃）；冒烟脚本现仅关闭非本应用的系统对话框，全部断言保留，
@@ -282,16 +291,16 @@ jobs:
 
             | 架构 | 安装包 |
             | --- | --- |
-            | Windows x64 | `LANChat-Next_0.2.0-beta.5_x64-setup.exe` |
-            | Windows ARM64 | `LANChat-Next_0.2.0-beta.5_arm64-setup.exe` |
-            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.5_arm64.apk` |
+            | Windows x64 | `LANChat-Next_0.2.0-beta.6_x64-setup.exe` |
+            | Windows ARM64 | `LANChat-Next_0.2.0-beta.6_arm64-setup.exe` |
+            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.6_arm64.apk` |
 
             校验：见 `SHA256SUMS.txt`，Windows 下运行
             `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 比对。
 
             Android APK 使用新发布密钥签名（非 debug 签名），仅含 arm64-v8a 原生库；
             签名证书指纹见 `APKSIGNER_VERIFY.txt`。安装前请先卸载 beta.1–beta.3：
-            `adb install LANChat-Next_0.2.0-beta.5_arm64.apk`，或把 APK 复制到手机后
+            `adb install LANChat-Next_0.2.0-beta.6_arm64.apk`，或把 APK 复制到手机后
             点击安装（需在系统设置中允许安装未知来源应用）。
 
             ### 已知限制
