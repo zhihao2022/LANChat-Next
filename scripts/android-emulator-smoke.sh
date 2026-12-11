@@ -93,17 +93,38 @@ wait_for_pid() {
   return 1
 }
 
+# 精确匹配 GMS 连带 kill 签名：模拟器 logcat 洪泛可达 ~1200 行/秒（2026-12-11
+# 实测：重启后进程被连带 kill，1.3s 后判定重试时原 -t 300 尾窗已冲过签名行，
+# 门禁误判失败）。改为全量 dump 到临时文件（同时避免 grep -q 提前关闭管道时
+# adb/logcat 的 SIGPIPE 与 pipefail 干扰判定），并按已消失进程的 pid 精确匹配
+# "Killing <pid>:<pkg> ... FontsProvider in dying proc"。pid 维度保证不会误吞
+# 其他进程或早先阶段无关的 kill 行；pid 未知时退回通用签名匹配。
+gms_fonts_kill_found() {
+  local dead_pid="${1:-}"
+  local tmp="$ART/logcat-check.txt"
+  adb logcat -d > "$tmp" 2>/dev/null || return 1
+  if [ -n "$dead_pid" ]; then
+    grep -q "Killing ${dead_pid}:.*depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc" "$tmp"
+  else
+    grep -q 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc' "$tmp"
+  fi
+}
+
 # 在 secs 秒内持续确认进程存活；一旦消失立即失败。
 assert_alive_for() {
   local secs="$1"
   local deadline=$((SECONDS + secs))
+  local current_pid="" last_pid=""
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if [ -z "$(get_pid)" ]; then
-      # 环境噪声兜底：仅当 logcat 明确出现 "depends on provider ... FontsProvider
-      # in dying proc"（GMS 被系统杀死，WebView 依赖其字体提供器被连带 kill）
-      # 且尚未用掉重试次数时，才重启一次；任何真实崩溃仍然 fail。
-      if [ "$GMS_KILL_RETRIES" -gt 0 ] && adb logcat -d -t 300 2>/dev/null \
-          | grep -q 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc'; then
+    current_pid="$(get_pid)"
+    if [ -n "$current_pid" ]; then
+      last_pid="$current_pid"
+    fi
+    if [ -z "$current_pid" ]; then
+      # 环境噪声兜底：仅当 logcat 明确出现该 pid 的 FontsProvider 连带 kill 行
+      # （GMS 被系统杀死，WebView 依赖其字体提供器被连带 kill）且尚未用掉
+      # 重试次数时，才重启一次；任何真实崩溃仍然 fail。
+      if [ "$GMS_KILL_RETRIES" -gt 0 ] && gms_fonts_kill_found "$last_pid"; then
         GMS_KILL_RETRIES=$((GMS_KILL_RETRIES - 1))
         info "ENVIRONMENTAL KILL: $PKG was killed as a GMS FontsProvider dependency (emulator artifact, not an app crash); relaunching (retries left: $GMS_KILL_RETRIES)"
         launch_app
@@ -174,8 +195,7 @@ ensure_foreground() {
   if wait_for_foreground 6; then
     return 0
   fi
-  if [ "$GMS_KILL_RETRIES" -gt 0 ] && adb logcat -d -t 400 2>/dev/null \
-      | grep -q 'depends on provider com.google.android.gms/.fonts.provider.FontsProvider in dying proc'; then
+  if [ "$GMS_KILL_RETRIES" -gt 0 ] && gms_fonts_kill_found "${PID2:-${PID:-}}"; then
     GMS_KILL_RETRIES=$((GMS_KILL_RETRIES - 1))
     info "ENVIRONMENTAL KILL before $purpose: $PKG was killed as a GMS FontsProvider dependency (emulator artifact, not an app crash); relaunching (retries left: $GMS_KILL_RETRIES)"
     launch_app
