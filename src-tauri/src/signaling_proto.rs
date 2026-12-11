@@ -539,13 +539,9 @@ fn ip_allowed(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
             }
             // 文档段 192.0.2/24、198.51.100/24、203.0.113/24
             let o = v4.octets();
-            if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+            !((o[0] == 192 && o[1] == 0 && o[2] == 2)
                 || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-            {
-                return false;
-            }
-            true
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
         }
         IpAddr::V6(v6) => {
             // IPv4-mapped 按内嵌 v4 规则审（防 ::ffff:127.0.0.1 绕过环回禁令）。
@@ -557,13 +553,7 @@ fn ip_allowed(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
             }
             // 文档段 2001:db8::/32、站点本地 fec0::/10
             let seg = v6.segments();
-            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
-                return false;
-            }
-            if (seg[0] & 0xffc0) == 0xfec0 {
-                return false;
-            }
-            true
+            !(seg[0] == 0x2001 && seg[1] == 0x0db8) && (seg[0] & 0xffc0) != 0xfec0
         }
     }
 }
