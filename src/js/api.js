@@ -113,6 +113,157 @@ async function apiConfirmPeer(peerId) {
   return data;
 }
 
+// P2P 设置：{enabled, signaling_url, stun_urls[], mode, allow_loopback}
+async function apiGetP2pSettings() {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("get_p2p_settings");
+  }
+  const resp = await fetch("/api/p2p_settings");
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `获取 P2P 设置失败: HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+// 更新 P2P 设置并立即生效；stunUrls 为逗号拼接字符串，错误为纯字符串走 errText()
+async function apiUpdateP2pSettings(enabled, signalingUrl, stunUrls, mode, allowLoopback) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("update_p2p_settings", {
+      enabled,
+      signalingUrl,
+      stunUrls,
+      mode,
+      allowLoopback,
+    });
+  }
+  const resp = await fetch("/api/p2p_settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enabled,
+      signaling_url: signalingUrl,
+      stun_urls: stunUrls,
+      mode,
+      allow_loopback: allowLoopback,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "保存 P2P 设置失败");
+  }
+  return data;
+}
+
+// 生成邀请字符串（intendedDid 可选，未指定时邀请对端不限定）
+async function apiCreateP2pInvite(intendedDid) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("create_p2p_invite", {
+      intendedDid: intendedDid || null,
+    });
+  }
+  const resp = await fetch("/api/p2p_create_invite", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ intended_did: intendedDid || null }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "生成邀请失败");
+  }
+  if (typeof data === "string") return data;
+  return data.invite || data;
+}
+
+// 导入邀请：返回 {peer_did, fingerprint, signaling_url, expires_at}
+async function apiImportP2pInvite(invite) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("import_p2p_invite", { invite });
+  }
+  const resp = await fetch("/api/p2p_import_invite", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ invite }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "导入邀请失败");
+  }
+  return data;
+}
+
+async function apiConnectP2pPeer(peerId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("connect_p2p_peer", { peerId });
+  }
+  const resp = await fetch("/api/p2p_connect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ peer_id: peerId }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "连接 P2P 失败");
+  }
+  return data;
+}
+
+async function apiDisconnectP2pPeer(peerId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("disconnect_p2p_peer", { peerId });
+  }
+  const resp = await fetch("/api/p2p_disconnect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ peer_id: peerId }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "断开 P2P 失败");
+  }
+  return data;
+}
+
+async function apiRemoveP2pPeer(peerId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("remove_p2p_peer", { peerId });
+  }
+  const resp = await fetch("/api/p2p_remove", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ peer_id: peerId }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "移除跨网络设备失败");
+  }
+  return data;
+}
+
+// P2P 连接状态列表：[{did, state, reason, transport, ice_pair, bridge_addr}]
+async function apiGetP2pStatuses() {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("get_p2p_statuses");
+  }
+  const resp = await fetch("/api/p2p_statuses");
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `获取 P2P 状态失败: HTTP ${resp.status}`);
+  }
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data.statuses)) return data.statuses;
+  if (Array.isArray(data.peers)) return data.peers;
+  return [];
+}
+
 // 获取设置
 async function apiGetSettings() {
   const tauri = getTauri();
@@ -1055,7 +1206,34 @@ async function apiRemoveCustomPeer(peer) {
     return data;
   }
 }
-// 说明：历史遗留的 apiCheckAutoDownload / apiRequestFile 以明文 http:// 直连对端 mTLS 端口，
+// 请求对端发送文件（手动下载）：Tauri request_file 命令 / 同源 /api/request_file，后端负责 mTLS。
+// senderId 为可选的发送方设备 DID：P2P-only 对端 addr 为空时后端需靠 DID 定位发送方；
+// 未提供时只发地址字段，保持旧 LAN 地址路径的向后兼容。
+async function apiRequestFile(senderAddr, senderMsgId, senderId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("request_file", {
+      senderAddr,
+      senderMsgId,
+      ...(senderId ? { senderId } : {}),
+    });
+  }
+  const resp = await fetch("/api/request_file", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sender_addr: senderAddr,
+      sender_msg_id: senderMsgId,
+      ...(senderId ? { sender_id: senderId } : {}),
+    }),
+  });
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(data.error || `请求文件失败: HTTP ${resp.status}`);
+  }
+  return resp.json().catch(() => ({}));
+}
+// 说明：历史遗留的 apiCheckAutoDownload 以明文 http:// 直连对端 mTLS 端口，
 // S6 后不可用且无调用点，已删除。文件传输统一走同源 /api/*（后端负责 mTLS）。
 
 /** 请求通知权限（按需调用，不在初始化时触发以避免 WebKit 警告） */

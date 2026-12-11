@@ -60,6 +60,60 @@
                 <div id="settings-error-msg" class="error-msg"></div>
             </div>
         </div>
+        <div id="p2p-panel" class="settings-panel p2p-panel" style="display: none;">
+            <h3 data-i18n="p2p_title">跨网络连接（P2P）</h3>
+            <div class="settings-content">
+                <div class="setting-item">
+                    <div class="setting-label-row">
+                        <label for="p2p-enabled-toggle" data-i18n="p2p_enable_label">启用跨网络:</label>
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="p2p-enabled-toggle">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+                </div>
+                <div class="setting-item">
+                    <label for="p2p-signaling-input" data-i18n="p2p_signaling_label">信令服务器:</label>
+                    <div class="path-input-group">
+                        <input type="text" id="p2p-signaling-input" placeholder="wss://example.com:8443">
+                    </div>
+                    <div class="p2p-hint" data-i18n="p2p_signaling_hint">公网请用 wss://；ws:// 仅本机测试</div>
+                </div>
+                <div class="setting-item">
+                    <label for="p2p-stun-input" data-i18n="p2p_stun_label">STUN 服务器（逗号分隔）:</label>
+                    <div class="path-input-group">
+                        <input type="text" id="p2p-stun-input" placeholder="stun:stun.l.google.com:19302">
+                    </div>
+                    <div class="p2p-hint" data-i18n="p2p_stun_hint">仅支持 STUN，不支持 TURN（直连失败即失败）</div>
+                </div>
+                <div class="button-group">
+                    <button id="save-p2p-btn" data-i18n="save">保存</button>
+                    <button id="cancel-p2p-btn" data-i18n="cancel">取消</button>
+                </div>
+                <div id="p2p-success-msg" class="success-msg"></div>
+                <div id="p2p-error-msg" class="error-msg"></div>
+                <div class="setting-item" style="margin-top:20px;">
+                    <label data-i18n="p2p_generate_invite">生成邀请</label>
+                    <div class="button-group">
+                        <button id="p2p-create-invite-btn" class="p2p-action-btn" data-i18n="p2p_generate_invite">生成邀请</button>
+                        <button id="p2p-copy-invite-btn" class="p2p-action-btn" data-i18n="p2p_copy_invite">复制邀请</button>
+                    </div>
+                    <textarea id="p2p-invite-output" data-i18n="p2p_invite_output_placeholder" placeholder="生成后邀请将显示在这里" rows="3" readonly></textarea>
+                </div>
+                <div class="setting-item">
+                    <label for="p2p-invite-input" data-i18n="p2p_import_invite">导入邀请</label>
+                    <textarea id="p2p-invite-input" data-i18n="p2p_invite_input_placeholder" placeholder="粘贴对方的邀请" rows="3"></textarea>
+                    <div class="button-group" style="margin-top:10px;">
+                        <button id="p2p-import-invite-btn" class="p2p-action-btn" data-i18n="p2p_import_invite">导入邀请</button>
+                    </div>
+                    <div id="p2p-import-result" class="p2p-import-result"></div>
+                </div>
+                <div class="setting-item">
+                    <label data-i18n="p2p_status_title">P2P 连接状态</label>
+                    <div id="p2p-status-list"></div>
+                </div>
+            </div>
+        </div>
         <div id="add-peer-panel" class="settings-panel" style="display: none;">
             <h3 data-i18n="add_peer_title">手动添加设备</h3>
             <div class="settings-content">
@@ -159,6 +213,7 @@
                         </button>
                         <h3 id="chat-with-name">用户名</h3>
                         <span id="peer-trust-badge" title="点击查看并确认设备身份" style="display:none;cursor:pointer;color:#c77d0a;font-size:12px;margin-left:8px"></span>
+                        <span id="peer-transport-badge" style="display:none;font-size:12px;margin-left:8px;color:#8be9fd"></span>
                         <button id="select-mode-btn" title="多选">
                             <svg viewBox="0 0 24 24"
                                  width="20"
@@ -185,6 +240,7 @@
                 <h1 id="my-name">正在加载...</h1>
                 <div class="header-buttons">
                     <button id="add-peer-btn">添加</button>
+                    <button id="p2p-btn">跨网络</button>
                     <button id="settings-btn">设置</button>
                     <button id="theme-btn">主题</button>
                 </div>

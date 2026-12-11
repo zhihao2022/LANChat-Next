@@ -690,8 +690,10 @@ pub async fn send_message(
             peer_addr = latest_addr;
         }
     }
+    // 传输路由：健康 LAN 优先；无 LAN 地址的跨网络设备走 P2P 桥。
+    peer_addr = crate::transport::resolve_addr_for(&peer_id, &peer_addr);
 
-    if is_offline_now {
+    if is_offline_now && !crate::transport::is_connected_global(&peer_id) {
         println!(
             "[Command] 用户 {} 处于离线记录中，直接保存为挂起状态",
             peer_id
@@ -868,7 +870,10 @@ pub async fn send_file(
             .unwrap_or(true)
     };
 
-    if is_offline_now {
+    // 传输路由（LAN 优先 / P2P 桥兜底）须在离线判定与 auto_download 探测前完成。
+    peer_addr = crate::transport::resolve_addr_for(&peer_id, &peer_addr);
+
+    if is_offline_now && !crate::transport::is_connected_global(&peer_id) {
         println!(
             "[Command] 用户 {} 处于离线记录中，直接保存文件消息为挂起状态",
             peer_id
@@ -1492,6 +1497,8 @@ pub async fn send_file_from_fd(
                     peerAddr = p.addr.clone();
                 }
             }
+            // 传输路由：LAN 优先，无 LAN 地址时走 P2P 桥。
+            peerAddr = crate::transport::resolve_addr_for(&peerId, &peerAddr);
         }
 
         // ── 检查接收端是否离线 ──
@@ -1504,7 +1511,7 @@ pub async fn send_file_from_fd(
                 .unwrap_or(true)
         };
 
-        if is_offline_now {
+        if is_offline_now && !crate::transport::is_connected_global(&peerId) {
             println!(
                 "[Command] 用户 {} 处于离线记录中，直接保存文件消息为挂起状态",
                 peerId
@@ -1658,6 +1665,7 @@ pub async fn send_file_from_fd(
         } else {
             peerAddr
         };
+        let peer_addr = crate::transport::resolve_addr_for(&peerId, &peer_addr);
 
         // 保存消息 + 缓存 FD，再上传
         let overall_status = if is_online { "sent" } else { "pending" };
@@ -2048,6 +2056,13 @@ pub async fn delete_user_complete(
 ) -> Result<(), String> {
     let my_id = crate::db::get_user_id(&state.pool).await?;
 
+    // 0. 关闭并注销该设备的 P2P 会话与跨网络设备记录（表可能不存在，忽略失败）。
+    crate::transport::close_session_for(&peer_id);
+    let _ = sqlx::query("DELETE FROM p2p_peers WHERE did = ?")
+        .bind(&peer_id)
+        .execute(&state.pool)
+        .await;
+
     // 1. 删除数据库记录
     crate::db::delete_user_and_history(&state.pool, &my_id, &peer_id).await?;
 
@@ -2090,24 +2105,44 @@ pub async fn request_file(
     peer_state: State<'_, PeerState>,
     sender_addr: String,
     sender_msg_id: i64,
+    sender_id: Option<String>,
 ) -> Result<(), String> {
-    // 地址解析：前端给的发送方地址必须与后端已认证 peer 表中的记录完全
-    // 一致，再以该记录的 device_id 过信任门禁（不再直接信任前端地址）。
-    let sender_peer = peer_state
-        .manager
-        .get_all_peers()
-        .into_iter()
-        .find(|p| p.addr == sender_addr);
-    let Some(sender_peer) = sender_peer else {
-        return Err("发送方不在已知设备表中".to_string());
+    // 地址解析：优先按前端给的发送方 DID（P2P 设备无 LAN 地址时必需）；
+    // 否则前端给的发送方地址必须与后端已认证 peer 表中的记录完全一致，
+    // 再以该记录的 device_id 过信任门禁（不再直接信任前端地址）。
+    let (sender_peer_id, target_addr) = if let Some(sid) = &sender_id {
+        if !crate::trust::is_valid_peer_id(sid) {
+            return Err("发送方 device_id 格式非法".to_string());
+        }
+        let known = peer_state.manager.get_peer(sid).is_some()
+            || crate::transport::is_connected_global(sid);
+        if !known {
+            return Err("发送方不在已知设备表中".to_string());
+        }
+        (
+            sid.clone(),
+            crate::transport::resolve_addr_for(sid, &sender_addr),
+        )
+    } else if let Some(did) = crate::transport::bridge_expected_did(&sender_addr) {
+        (did, sender_addr.clone())
+    } else {
+        let sender_peer = peer_state
+            .manager
+            .get_all_peers()
+            .into_iter()
+            .find(|p| p.addr == sender_addr && !p.addr.is_empty());
+        let Some(sender_peer) = sender_peer else {
+            return Err("发送方不在已知设备表中".to_string());
+        };
+        let addr = crate::transport::resolve_addr_for(&sender_peer.id, &sender_peer.addr);
+        (sender_peer.id.clone(), addr)
     };
-    if ensure_peer_trusted(&state.pool, &sender_peer.id)
+    if ensure_peer_trusted(&state.pool, &sender_peer_id)
         .await
         .is_err()
     {
         return Err("请先确认对方设备后才能接收文件".to_string());
     }
-    let target_addr = sender_peer.addr.clone();
     println!("[手动下载] 桌面端接收端请求文件: msg_id={}", sender_msg_id);
     let my_id = crate::db::get_user_id(&state.pool).await?;
     let req_msg = serde_json::json!({
@@ -2131,6 +2166,75 @@ pub async fn set_notifications_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     crate::db::set_notifications_enabled(&state.pool, enabled).await
+}
+
+// ── P2P 命令（跨网络直连；设置即时生效） ──
+
+fn p2p_mgr() -> Result<std::sync::Arc<crate::transport::TransportManager>, String> {
+    crate::transport::global()
+        .cloned()
+        .ok_or_else(|| "P2P 服务未就绪".to_string())
+}
+
+#[tauri::command]
+pub fn get_p2p_settings() -> Result<crate::transport::P2pSettings, String> {
+    Ok(p2p_mgr()?.settings())
+}
+
+#[tauri::command]
+pub async fn update_p2p_settings(
+    enabled: bool,
+    signaling_url: String,
+    stun_urls: String,
+    mode: String,
+    allow_loopback: bool,
+) -> Result<crate::transport::P2pSettings, String> {
+    let settings = crate::transport::P2pSettings {
+        enabled,
+        signaling_url: signaling_url.trim().to_string(),
+        stun_urls: stun_urls
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        mode: if mode == "force_p2p" {
+            "force_p2p".to_string()
+        } else {
+            "auto".to_string()
+        },
+        allow_loopback,
+    };
+    p2p_mgr()?.update_settings(settings).await
+}
+
+#[tauri::command]
+pub async fn create_p2p_invite(intended_did: Option<String>) -> Result<String, String> {
+    p2p_mgr()?.create_invite(intended_did).await
+}
+
+#[tauri::command]
+pub async fn import_p2p_invite(invite: String) -> Result<serde_json::Value, String> {
+    p2p_mgr()?.import_invite(&invite).await
+}
+
+#[tauri::command]
+pub async fn connect_p2p_peer(peer_id: String) -> Result<(), String> {
+    p2p_mgr()?.connect_peer(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn disconnect_p2p_peer(peer_id: String) -> Result<(), String> {
+    p2p_mgr()?.disconnect_peer(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn remove_p2p_peer(peer_id: String) -> Result<(), String> {
+    p2p_mgr()?.remove_peer(&peer_id).await
+}
+
+#[tauri::command]
+pub async fn get_p2p_statuses() -> Result<Vec<crate::transport::P2pStatusView>, String> {
+    Ok(p2p_mgr()?.list_statuses().await)
 }
 
 #[tauri::command]

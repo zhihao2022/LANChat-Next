@@ -20,10 +20,19 @@ name = "lanchat-web"
 path = "src/server_main.rs"
 required-features = ["web"]
 
+[[bin]]
+name = "lanchat-signaling"
+path = "src/signaling_main.rs"
+required-features = ["signaling"]
+
 [features]
 default = ["desktop"]
-desktop = ["tauri", "tauri-plugin-fs", "tauri-plugin-dialog", "tauri-plugin-log", "tauri-plugin-single-instance", "tauri-plugin-opener", "tauri-build", "sysinfo", "clipboard-rs", "wl-clipboard-rs"]
-web = ["sysinfo"]
+desktop = ["tauri", "tauri-plugin-fs", "tauri-plugin-dialog", "tauri-plugin-log", "tauri-plugin-single-instance", "tauri-plugin-opener", "tauri-build", "dep:sysinfo", "clipboard-rs", "wl-clipboard-rs", "p2p"]
+web = ["dep:sysinfo", "p2p"]
+# 信令服务：独立轻量二进制，不含 WebRTC 栈（sysinfo 仅因 lib 无条件引用 discovery）
+signaling = ["dep:sysinfo"]
+# P2P 传输（WebRTC DataChannel）：桌面/Web 二进制启用，信令服务不需要
+p2p = ["dep:webrtc", "dep:rtc", "dep:bytes", "dep:async-trait"]
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [], optional = true }
@@ -42,7 +51,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros"] }
 # Web 服务器 - 两端都需要
 axum = { version = "0.7", features = ["ws", "multipart"] }
 tower-http = { version = "0.5", features = ["fs", "cors"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 clap = { version = "4.4", features = ["derive"] }
 rust-embed = "8.0"
@@ -68,6 +77,11 @@ pkcs8 = { version = "0.10", default-features = false, features = ["alloc"] }
 sha2 = "0.10"
 data-encoding = "2"
 x509-parser = "0.18"
+# P2P WebRTC（精确 pin：pre-1.0，0.21.x→1.0 公开 API 稳定承诺期内；ring 后端与现有 rustls 工具链一致）
+webrtc = { version = "=0.21.3", optional = true }
+rtc = { version = "=0.21.3", optional = true }
+bytes = { version = "1", optional = true }
+async-trait = { version = "0.1", optional = true }
 
 # ━━━ 平台特定依赖（以下均为 [target.'cfg()'.dependencies] ━━━
 

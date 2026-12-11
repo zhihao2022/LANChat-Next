@@ -90,8 +90,24 @@ function initNameEditor() {
   });
 }
 
+// P2P 失败态判定：后端 state 可能为 "failed" / "p2p_failed" 等，统一按含 fail 处理。
+function isP2pFailedState(state) {
+  return typeof state === "string" && state.toLowerCase().includes("fail");
+}
+
+// 传输徽章：文本与 title 均按文本属性赋值（state/reason 来自后端，不进 innerHTML）。
+function setTransportBadge(span, transportType, p2pState, p2pReason) {
+  if (!span) return;
+  const isP2p = transportType === "p2p";
+  span.textContent = isP2p ? "P2P" : "LAN";
+  span.dataset.transport = isP2p ? "p2p" : "lan";
+  const detail = [p2pState, p2pReason].filter((v) => typeof v === "string" && v).join(": ");
+  span.title = detail || (isP2p ? t("transport_p2p_direct") : t("transport_lan_direct"));
+  span.classList.toggle("user-transport-warn", isP2p && isP2pFailedState(p2pState));
+}
+
 // 添加新用户到列表
-async function addUserToList(id, name, addr, isOffline = false) {
+async function addUserToList(id, name, addr, isOffline = false, transportType, p2pState, p2pReason) {
   const list = document.getElementById("user-list");
   if (!list) return;
 
@@ -100,7 +116,7 @@ async function addUserToList(id, name, addr, isOffline = false) {
   for (let item of existingItems) {
     if (item.dataset.id === id) {
       // 已存在,更新状态
-      updateUserStatus(item, name, addr, isOffline);
+      updateUserStatus(item, name, addr, isOffline, transportType, p2pState, p2pReason);
       return;
     }
   }
@@ -110,6 +126,9 @@ async function addUserToList(id, name, addr, isOffline = false) {
   li.dataset.id = id;
   li.dataset.name = name;
   li.dataset.addr = addr;
+  li.dataset.transport = transportType === "p2p" ? "p2p" : "lan";
+  li.dataset.p2pState = p2pState || "";
+  li.dataset.p2pReason = p2pReason || "";
   // 安全：name/addr 来自网络（对端可完全控制），必须按文本渲染。
   const nameSpan = document.createElement("span");
   nameSpan.className = "user-name";
@@ -117,11 +136,15 @@ async function addUserToList(id, name, addr, isOffline = false) {
   const addrSpan = document.createElement("span");
   addrSpan.className = "user-addr";
   addrSpan.textContent = addr;
+  const transportSpan = document.createElement("span");
+  transportSpan.className = "user-transport";
+  setTransportBadge(transportSpan, transportType, p2pState, p2pReason);
   const statusSpan = document.createElement("span");
   statusSpan.className = "user-status";
   statusSpan.textContent = isOffline ? "offline" : "";
   li.appendChild(nameSpan);
   li.appendChild(addrSpan);
+  li.appendChild(transportSpan);
   li.appendChild(statusSpan);
 
   if (isOffline) {
@@ -135,6 +158,9 @@ async function addUserToList(id, name, addr, isOffline = false) {
       id: targetLi.dataset.id,
       name: targetLi.dataset.name,
       addr: targetLi.dataset.addr,
+      transport_type: targetLi.dataset.transport || "lan",
+      p2p_state: targetLi.dataset.p2pState || "",
+      p2p_reason: targetLi.dataset.p2pReason || "",
     });
   });
 
@@ -196,18 +222,32 @@ async function addUserToList(id, name, addr, isOffline = false) {
 }
 
 // 更新用户状态
-function updateUserStatus(item, name, addr, isOffline) {
+function updateUserStatus(item, name, addr, isOffline, transportType, p2pState, p2pReason) {
   const statusSpan = item.querySelector(".user-status");
   const nameSpan = item.querySelector(".user-name");
   const addrSpan = item.querySelector(".user-addr");
+  let transportSpan = item.querySelector(".user-transport");
 
   if (nameSpan) nameSpan.textContent = name;
   if (addrSpan) addrSpan.textContent = addr;
   if (statusSpan) statusSpan.textContent = isOffline ? "OFF" : "";
+  if (!transportSpan) {
+    transportSpan = document.createElement("span");
+    transportSpan.className = "user-transport";
+    if (statusSpan) {
+      item.insertBefore(transportSpan, statusSpan);
+    } else {
+      item.appendChild(transportSpan);
+    }
+  }
+  setTransportBadge(transportSpan, transportType, p2pState, p2pReason);
 
   // 实时更新 DOM 的隐式数据属性
   item.dataset.name = name;
   item.dataset.addr = addr;
+  item.dataset.transport = transportType === "p2p" ? "p2p" : "lan";
+  item.dataset.p2pState = p2pState || "";
+  item.dataset.p2pReason = p2pReason || "";
 
   const wasOffline = item.classList.contains("offline");
 
@@ -494,6 +534,42 @@ async function refreshPeerTrustBadge(peer) {
   }
 }
 
+// 聊天头部传输徽章：LAN 直连 / P2P 直连 / P2P：<state>（<reason>）。
+// peer 字段可能来自列表 dataset 或轮询 payload，兼容 snake_case 与 camelCase。
+function refreshPeerTransportBadge(peer) {
+  const badge = document.getElementById("peer-transport-badge");
+  if (!badge) return;
+  if (!peer || !peer.id) {
+    badge.style.display = "none";
+    badge.onclick = null;
+    badge.classList.remove("p2p-failed");
+    return;
+  }
+  const transportType = peer.transport_type || peer.transportType || peer.transport || "lan";
+  const p2pState = peer.p2p_state || peer.p2pState || peer.state || "";
+  const p2pReason = peer.p2p_reason || peer.p2pReason || peer.reason || "";
+  const isP2p = transportType === "p2p";
+  const failed = isP2p && isP2pFailedState(p2pState);
+
+  if (failed) {
+    const detail = p2pReason
+      ? (currentLang === "en" ? `${p2pState} (${p2pReason})` : `${p2pState}（${p2pReason}）`)
+      : p2pState;
+    badge.textContent = currentLang === "en" ? `P2P: ${detail}` : `P2P：${detail}`;
+  } else if (isP2p) {
+    badge.textContent = t("transport_p2p_direct");
+  } else {
+    badge.textContent = t("transport_lan_direct");
+  }
+  badge.title = [p2pState, p2pReason].filter(Boolean).join(": ");
+  badge.classList.toggle("p2p-failed", failed);
+  badge.style.cursor = failed ? "pointer" : "default";
+  badge.onclick = failed
+    ? () => { alert(p2pReason || p2pState || "P2P connection failed"); }
+    : null;
+  badge.style.display = "inline";
+}
+
 function openChat(peer) {
   const chatContainer = document.getElementById("chat-container");
   if (!chatContainer) return;
@@ -523,6 +599,7 @@ function openChat(peer) {
 
   if (chatWithName) chatWithName.textContent = `${peer.name}`;
   refreshPeerTrustBadge(peer);
+  refreshPeerTransportBadge(peer);
   if (chatMessages) chatMessages.innerHTML = ""; // 加载前清空
 
   // 4. 消除红点和高亮
@@ -574,6 +651,7 @@ function performCloseChatUI() {
   const chatContainer = document.getElementById("chat-container");
   if (chatContainer) chatContainer.style.display = "none";
   window.currentChatPeer = null;
+  refreshPeerTransportBadge(null);
   updateListHighlight(null); // 清除高亮
 }
 
@@ -1266,29 +1344,13 @@ function createMessageElement(message, isSent) {
         }
         console.log("[手动下载] 请求文件: msg_id=", senderMsgId, "from=", fromId, "addr=", senderAddr);
         try {
-          const tauri = window.__TAURI__;
-          if (tauri) {
-            await tauri.core.invoke("request_file", {
-              senderAddr,
-              senderMsgId,
-            });
-          } else {
-            const resp = await fetch("/api/request_file", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                sender_addr: senderAddr,
-                sender_msg_id: senderMsgId,
-                sender_id: fromId,
-              }),
-            });
-            if (!resp.ok) {
-              const data = await resp.json().catch(() => ({}));
-              console.error("[UI] 请求文件失败:", data.error || resp.status);
-              rollbackStatus();
-              alert("接收文件失败: " + (data.error || `HTTP ${resp.status}`));
-            }
-          }
+          // P2P-only 对端 addr 为空，带上当前聊天对象的设备 DID 供后端定位发送方；
+          // 取不到时回退到消息的 from_id，再取不到则走旧的纯地址路径（senderId 省略）。
+          await apiRequestFile(
+            senderAddr,
+            senderMsgId,
+            window.currentChatPeer.id || fromId || undefined,
+          );
         } catch (e) {
           console.error("[UI] 请求文件失败:", e);
           rollbackStatus();
@@ -2479,6 +2541,212 @@ function initSettings() {
   });
 }
 
+// 初始化 P2P（跨网络）面板
+function initP2pPanel() {
+  const p2pBtn = document.getElementById("p2p-btn");
+  const panel = document.getElementById("p2p-panel");
+  if (!p2pBtn || !panel) return;
+  const enabledToggle = document.getElementById("p2p-enabled-toggle");
+  const signalingInput = document.getElementById("p2p-signaling-input");
+  const stunInput = document.getElementById("p2p-stun-input");
+  const saveBtn = document.getElementById("save-p2p-btn");
+  const cancelBtn = document.getElementById("cancel-p2p-btn");
+  const successMsg = document.getElementById("p2p-success-msg");
+  const errorMsg = document.getElementById("p2p-error-msg");
+  const createInviteBtn = document.getElementById("p2p-create-invite-btn");
+  const copyInviteBtn = document.getElementById("p2p-copy-invite-btn");
+  const inviteOutput = document.getElementById("p2p-invite-output");
+  const inviteInput = document.getElementById("p2p-invite-input");
+  const importInviteBtn = document.getElementById("p2p-import-invite-btn");
+  const importResult = document.getElementById("p2p-import-result");
+  const statusList = document.getElementById("p2p-status-list");
+  // mode / allow_loopback 面板无控件，保存时原样带回加载到的值避免冲掉后端默认。
+  let loadedMode = "";
+  let loadedAllowLoopback = false;
+  let statusTimer = null;
+
+  function clearMsgs() {
+    if (successMsg) { successMsg.textContent = ""; successMsg.classList.remove("show"); }
+    if (errorMsg) errorMsg.textContent = "";
+  }
+  function showSuccess(text) {
+    if (!successMsg) return;
+    successMsg.textContent = text;
+    successMsg.classList.add("show");
+  }
+  function showError(e) {
+    if (errorMsg) errorMsg.textContent = errText(e);
+    if (successMsg) { successMsg.textContent = ""; successMsg.classList.remove("show"); }
+  }
+  function applySettings(s) {
+    if (!s || typeof s !== "object") return;
+    if (enabledToggle && typeof s.enabled === "boolean") enabledToggle.checked = s.enabled;
+    if (signalingInput && typeof s.signaling_url === "string") signalingInput.value = s.signaling_url;
+    if (stunInput && s.stun_urls !== undefined) {
+      stunInput.value = Array.isArray(s.stun_urls)
+        ? s.stun_urls.join(", ")
+        : String(s.stun_urls || "");
+    }
+    if (typeof s.mode === "string" && s.mode) loadedMode = s.mode;
+    if (typeof s.allow_loopback === "boolean") loadedAllowLoopback = s.allow_loopback;
+  }
+  async function loadP2pSettings() {
+    try {
+      const settings = await apiGetP2pSettings();
+      applySettings(settings);
+      return settings;
+    } catch (e) {
+      console.warn("[UI] 加载 P2P 设置失败:", errText(e));
+      showError(e);
+      return null;
+    }
+  }
+  function shortDid(did) {
+    const s = String(did || "");
+    return s.length > 16 ? `${s.slice(0, 8)}…${s.slice(-4)}` : s;
+  }
+  async function refreshP2pStatuses() {
+    if (!statusList) return;
+    try {
+      const statuses = await apiGetP2pStatuses();
+      // 安全：状态字段来自后端/对端可能影响连接的设备，全部按文本渲染。
+      statusList.textContent = "";
+      if (!Array.isArray(statuses) || statuses.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "p2p-status-item";
+        empty.textContent = t("p2p_no_status");
+        statusList.appendChild(empty);
+        return;
+      }
+      for (const st of statuses) {
+        const item = document.createElement("div");
+        item.className = "p2p-status-item";
+        const parts = [];
+        parts.push(shortDid(st.did || st.peer_did || st.peer_id || ""));
+        if (st.state) parts.push(String(st.state));
+        if (st.transport) parts.push(String(st.transport));
+        if (st.reason) parts.push(String(st.reason));
+        if (st.ice_pair) parts.push(String(st.ice_pair));
+        item.textContent = parts.filter((v) => v).join(" · ");
+        statusList.appendChild(item);
+      }
+    } catch (e) {
+      statusList.textContent = "";
+      const errEl = document.createElement("div");
+      errEl.className = "p2p-status-item";
+      errEl.textContent = errText(e);
+      statusList.appendChild(errEl);
+    }
+  }
+  function startStatusPolling() {
+    stopStatusPolling();
+    refreshP2pStatuses();
+    statusTimer = setInterval(refreshP2pStatuses, 1000);
+  }
+  function stopStatusPolling() {
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  }
+  function closePanel() {
+    panel.style.display = "none";
+    stopStatusPolling();
+    clearMsgs();
+  }
+
+  p2pBtn.addEventListener("click", async () => {
+    if (panel.style.display === "block") {
+      closePanel();
+    } else {
+      panel.style.display = "block";
+      clearMsgs();
+      await loadP2pSettings();
+      startStatusPolling();
+    }
+  });
+
+  if (cancelBtn) cancelBtn.addEventListener("click", closePanel);
+
+  if (saveBtn) {
+    saveBtn.addEventListener("click", async () => {
+      try {
+        clearMsgs();
+        const updated = await apiUpdateP2pSettings(
+          enabledToggle ? enabledToggle.checked : false,
+          signalingInput ? signalingInput.value.trim() : "",
+          stunInput ? stunInput.value.trim() : "",
+          loadedMode,
+          loadedAllowLoopback,
+        );
+        applySettings(updated);
+        showSuccess(t("p2p_saved"));
+        refreshP2pStatuses();
+      } catch (e) {
+        showError(e);
+      }
+    });
+  }
+
+  if (createInviteBtn) {
+    createInviteBtn.addEventListener("click", async () => {
+      try {
+        clearMsgs();
+        const invite = await apiCreateP2pInvite();
+        const inviteStr = typeof invite === "string" ? invite : ((invite && invite.invite) || "");
+        if (!inviteStr) throw new Error(t("p2p_invite_empty_result"));
+        if (inviteOutput) inviteOutput.value = inviteStr;
+        showSuccess(t("p2p_invite_generated"));
+      } catch (e) {
+        showError(e);
+      }
+    });
+  }
+
+  if (copyInviteBtn) {
+    copyInviteBtn.addEventListener("click", async () => {
+      const value = inviteOutput ? inviteOutput.value : "";
+      if (!value) return;
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.writeText) {
+          throw new Error("clipboard unavailable");
+        }
+        await navigator.clipboard.writeText(value);
+        clearMsgs();
+        showSuccess(t("p2p_copied"));
+      } catch (_) {
+        // 兜底：选中文本让用户手动复制，不引入新依赖。
+        if (inviteOutput) { inviteOutput.focus(); inviteOutput.select(); }
+        if (importResult) importResult.textContent = t("p2p_copy_failed_manual");
+      }
+    });
+  }
+
+  if (importInviteBtn) {
+    importInviteBtn.addEventListener("click", async () => {
+      const invite = inviteInput ? inviteInput.value.trim() : "";
+      if (!invite) {
+        if (errorMsg) errorMsg.textContent = t("p2p_invite_empty");
+        return;
+      }
+      try {
+        clearMsgs();
+        const result = await apiImportP2pInvite(invite);
+        const fp = (result && (result.fingerprint || result.peer_did)) || "";
+        if (importResult) {
+          importResult.textContent = fp
+            ? `${t("p2p_fingerprint_label")}: ${formatFingerprint(fp)}\n${t("p2p_imported_hint")}`
+            : t("p2p_imported_hint");
+        }
+        showSuccess(t("p2p_import_success"));
+        refreshP2pStatuses();
+      } catch (e) {
+        showError(e);
+      }
+    });
+  }
+
+  // 初始化时加载一次当前值（失败仅记日志，面板打开时会再加载并提示）。
+  loadP2pSettings();
+}
+
 // 初始化手动添加设备功能
 function initAddPeer() {
   const addBtn = document.getElementById("add-peer-btn");
@@ -2689,6 +2957,37 @@ const i18n = {
     file_offered: "未下载",
     file_invalid: "已失效",
     no_custom_devices: "暂无自定义设备",
+    p2p_btn: "跨网络",
+    p2p_title: "跨网络连接（P2P）",
+    p2p_enable_label: "启用跨网络:",
+    p2p_signaling_label: "信令服务器:",
+    p2p_signaling_hint: "公网请用 wss://；ws:// 仅本机测试",
+    p2p_stun_label: "STUN 服务器（逗号分隔）:",
+    p2p_stun_hint: "仅支持 STUN，不支持 TURN（直连失败即失败）",
+    p2p_generate_invite: "生成邀请",
+    p2p_copy_invite: "复制邀请",
+    p2p_import_invite: "导入邀请",
+    p2p_invite_output_placeholder: "生成后邀请将显示在这里",
+    p2p_invite_input_placeholder: "粘贴对方的邀请",
+    p2p_status_title: "P2P 连接状态",
+    p2p_no_status: "暂无跨网络连接",
+    p2p_saved: "✓ P2P 设置已保存",
+    p2p_invite_generated: "✓ 邀请已生成，请复制后发给对方",
+    p2p_invite_empty_result: "生成邀请失败：返回为空",
+    p2p_invite_empty: "请先粘贴邀请内容",
+    p2p_copied: "✓ 邀请已复制",
+    p2p_copy_failed_manual: "复制失败，请在邀请文本框中手动全选复制。",
+    p2p_import_success: "✓ 邀请导入成功",
+    p2p_imported_hint: "请打开与该设备的聊天，核对设备指纹一致后点击信任徽章确认，即可互传文件。",
+    p2p_fingerprint_label: "设备指纹",
+    transport_lan_direct: "LAN 直连",
+    transport_p2p_direct: "P2P 直连",
+    p2p_reconnect: "重新连接",
+    p2p_disconnect: "断开 P2P",
+    p2p_remove: "移除跨网络设备",
+    p2p_remove_confirm: "确定要移除该跨网络设备吗？此操作不可恢复。",
+    p2p_reconnect_fail: "重新连接失败",
+    p2p_disconnect_fail: "断开 P2P 失败",
   },
   en: {
     language: "Language",
@@ -2732,6 +3031,37 @@ const i18n = {
     file_offered: "offered",
     file_invalid: "expired",
     no_custom_devices: "No custom devices",
+    p2p_btn: "Cross-network",
+    p2p_title: "Cross-network (P2P)",
+    p2p_enable_label: "Enable cross-network:",
+    p2p_signaling_label: "Signaling server:",
+    p2p_signaling_hint: "Use wss:// for public servers; ws:// is for local testing only",
+    p2p_stun_label: "STUN servers (comma-separated):",
+    p2p_stun_hint: "STUN only, no TURN (connection fails if direct connection fails)",
+    p2p_generate_invite: "Generate invite",
+    p2p_copy_invite: "Copy invite",
+    p2p_import_invite: "Import invite",
+    p2p_invite_output_placeholder: "Your invite will appear here",
+    p2p_invite_input_placeholder: "Paste an invite from the other side",
+    p2p_status_title: "P2P connection status",
+    p2p_no_status: "No cross-network connections yet",
+    p2p_saved: "✓ P2P settings saved",
+    p2p_invite_generated: "✓ Invite generated — copy it to the other side",
+    p2p_invite_empty_result: "Failed to generate invite: empty result",
+    p2p_invite_empty: "Paste an invite first",
+    p2p_copied: "✓ Invite copied",
+    p2p_copy_failed_manual: "Copy failed — please select the invite text manually.",
+    p2p_import_success: "✓ Invite imported",
+    p2p_imported_hint: "Open the chat with that peer, verify the fingerprint matches, then confirm via the trust badge to enable file transfer.",
+    p2p_fingerprint_label: "Fingerprint",
+    transport_lan_direct: "LAN direct",
+    transport_p2p_direct: "P2P direct",
+    p2p_reconnect: "Reconnect",
+    p2p_disconnect: "Disconnect P2P",
+    p2p_remove: "Remove cross-network peer",
+    p2p_remove_confirm: "Remove this cross-network peer? This cannot be undone.",
+    p2p_reconnect_fail: "Reconnect failed",
+    p2p_disconnect_fail: "Disconnect P2P failed",
   },
 };
 
@@ -2811,6 +3141,9 @@ function applyTranslation() {
   if (settingsBtn) settingsBtn.textContent = t("settings");
   const addPeerBtn = document.getElementById("add-peer-btn");
   if (addPeerBtn) addPeerBtn.textContent = t("add");
+  const p2pBtn = document.getElementById("p2p-btn");
+  if (p2pBtn) p2pBtn.textContent = t("p2p_btn");
+  if (window.currentChatPeer) refreshPeerTransportBadge(window.currentChatPeer);
   const themeBtn = document.getElementById("theme-btn");
   if (themeBtn) themeBtn.textContent = t("theme_btn");
   const chatInput = document.getElementById("chat-input");
@@ -3767,13 +4100,15 @@ async function showUserActionDialog(peerId, userName) {
     if (el.dataset.id === peerId) userLi = el;
   });
   const isOffline = userLi ? userLi.classList.contains("offline") : true;
+  const isP2p = !!(userLi && userLi.dataset.transport === "p2p");
 
   // 2. 检测是否有聊天记录
   const history = await apiGetChatHistory(peerId, 1, 0);
   const hasHistory = history && history.length > 0;
 
-  // 如果是在线用户,且连聊天记录都没有,那完全没有任何可管理的操作,直接忽略长按/右键
-  if (!isOffline && !hasHistory) {
+  // 如果是在线用户,且连聊天记录都没有,那完全没有任何可管理的操作,直接忽略长按/右键；
+  // P2P 对端即使无历史也可管理（重连/断开/移除），不走此早返回。
+  if (!isOffline && !hasHistory && !isP2p) {
     console.log(`[UI] 在线用户 "${userName}" 无聊天记录,无需弹出管理菜单`);
     return;
   }
@@ -3800,6 +4135,16 @@ async function showUserActionDialog(peerId, userName) {
   if (hasHistory) {
     buttonsHtml +=
       `<button id="mgmt-clear-btn" class="mgmt-action-btn btn-grad-warning">清空聊天记录</button>`;
+  }
+
+  // P2P 对端的管理动作（文案为内部 i18n 字符串，不含对端数据）
+  if (isP2p) {
+    buttonsHtml +=
+      `<button id="mgmt-p2p-connect-btn" class="mgmt-action-btn btn-grad-warning">${t("p2p_reconnect")}</button>`;
+    buttonsHtml +=
+      `<button id="mgmt-p2p-disconnect-btn" class="mgmt-action-btn btn-grad-warning">${t("p2p_disconnect")}</button>`;
+    buttonsHtml +=
+      `<button id="mgmt-p2p-remove-btn" class="mgmt-action-btn btn-grad-danger">${t("p2p_remove")}</button>`;
   }
 
   buttonsHtml +=
@@ -3865,6 +4210,52 @@ async function showUserActionDialog(peerId, userName) {
           const btn = document.getElementById("scroll-to-bottom-btn");
           if (btn) btn.classList.remove("show");
         }
+        closeMgmt();
+      });
+    };
+  }
+
+  // --- P2P 管理动作 ---
+  const connectBtn = document.getElementById("mgmt-p2p-connect-btn");
+  if (connectBtn) {
+    connectBtn.onclick = async () => {
+      try {
+        await apiConnectP2pPeer(peerId);
+        closeMgmt();
+      } catch (e) {
+        alert(t("p2p_reconnect_fail") + ": " + errText(e));
+      }
+    };
+  }
+
+  const disconnectBtn = document.getElementById("mgmt-p2p-disconnect-btn");
+  if (disconnectBtn) {
+    disconnectBtn.onclick = async () => {
+      try {
+        await apiDisconnectP2pPeer(peerId);
+        closeMgmt();
+      } catch (e) {
+        alert(t("p2p_disconnect_fail") + ": " + errText(e));
+      }
+    };
+  }
+
+  const removeP2pBtn = document.getElementById("mgmt-p2p-remove-btn");
+  if (removeP2pBtn) {
+    removeP2pBtn.onclick = () => {
+      showConfirm(t("p2p_remove_confirm"), async () => {
+        if (window.currentChatPeer && window.currentChatPeer.id === peerId) {
+          performCloseChatUI();
+        }
+        await apiRemoveP2pPeer(peerId);
+
+        let el = null;
+        document.querySelectorAll("#user-list li").forEach((item) => {
+          if (item.dataset.id === peerId) el = item;
+        });
+        if (el) el.remove();
+
+        sortUserList();
         closeMgmt();
       });
     };

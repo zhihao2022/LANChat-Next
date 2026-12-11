@@ -153,6 +153,11 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release --bin lanchat-web --features web --no-default-features --target ${{ matrix.target }}
 
+      # signaling 只做连接协调、不含 webrtc/ring 客户端栈，无需 clang；与 lanchat-web 同口径构建。
+      - name: Build signaling server binary
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-signaling --features signaling --no-default-features --target ${{ matrix.target }}
+
       - name: Package Windows NSIS installer
         working-directory: src-tauri
         run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
@@ -164,6 +169,7 @@ jobs:
           $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
           Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
           Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-web.exe" -Destination dist -Force
+          Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-signaling.exe" -Destination dist -Force
           Copy-Item -Path "THIRD_PARTY_NOTICES.md" -Destination dist -Force
           Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
@@ -215,6 +221,12 @@ jobs:
               platform=$(basename "$(dirname "$f")")
               arch=${platform#lanchat-next-release-windows-}
               base="lanchat-web-${arch}.exe"
+            fi
+            # 同上：lanchat-signaling.exe 双架构同名，同样加架构后缀避免 duplicate-basename 硬失败
+            if [ "$base" = "lanchat-signaling.exe" ]; then
+              platform=$(basename "$(dirname "$f")")
+              arch=${platform#lanchat-next-release-windows-}
+              base="lanchat-signaling-${arch}.exe"
             fi
             if [ -e "release-assets/$base" ]; then
               # 架构无关文件（第三方声明）会出现在每个平台的产物里，保留一份即可

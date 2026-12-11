@@ -184,3 +184,43 @@ commands.allow = ["set_language"]
 identifier = "allow-request-permission-on-android"
 description = "Allows requesting Android notification permission"
 commands.allow = ["request_permission_on_android"]
+
+[[permission]]
+identifier = "allow-get-p2p-settings"
+description = "Allows reading P2P settings"
+commands.allow = ["get_p2p_settings"]
+
+[[permission]]
+identifier = "allow-update-p2p-settings"
+description = "Allows updating P2P settings"
+commands.allow = ["update_p2p_settings"]
+
+[[permission]]
+identifier = "allow-create-p2p-invite"
+description = "Allows creating a P2P device invite"
+commands.allow = ["create_p2p_invite"]
+
+[[permission]]
+identifier = "allow-import-p2p-invite"
+description = "Allows importing a P2P device invite"
+commands.allow = ["import_p2p_invite"]
+
+[[permission]]
+identifier = "allow-connect-p2p-peer"
+description = "Allows initiating a P2P connection to a peer"
+commands.allow = ["connect_p2p_peer"]
+
+[[permission]]
+identifier = "allow-disconnect-p2p-peer"
+description = "Allows disconnecting a P2P session"
+commands.allow = ["disconnect_p2p_peer"]
+
+[[permission]]
+identifier = "allow-remove-p2p-peer"
+description = "Allows removing a cross-network P2P device"
+commands.allow = ["remove_p2p_peer"]
+
+[[permission]]
+identifier = "allow-get-p2p-statuses"
+description = "Allows reading P2P session statuses"
+commands.allow = ["get_p2p_statuses"]

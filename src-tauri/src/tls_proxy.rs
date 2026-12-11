@@ -120,6 +120,45 @@ async fn handle(
     upstream: &str,
     internal_key: [u8; 32],
 ) -> Result<(), String> {
+    handle_stream(socket, acceptor, upstream, internal_key, None, None).await
+}
+
+/// P2P 入站：DataChannel 字节流承载同一套 mTLS，之后与 LAN 路径完全同路。
+/// `expected_did` 必须与客户端证书 DID 一致（会话绑定校验证书身份）；
+/// `on_authenticated` 在 ALPN+证书身份通过后回调一次（供会话状态机）。
+pub async fn handle_p2p_stream<S>(
+    stream: S,
+    acceptor: TlsAcceptor,
+    upstream: &str,
+    internal_key: [u8; 32],
+    expected_did: &str,
+    on_authenticated: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_stream(
+        stream,
+        acceptor,
+        upstream,
+        internal_key,
+        Some(expected_did),
+        on_authenticated,
+    )
+    .await
+}
+
+async fn handle_stream<S>(
+    socket: S,
+    acceptor: TlsAcceptor,
+    upstream: &str,
+    internal_key: [u8; 32],
+    expected_did: Option<&str>,
+    on_authenticated: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // 握手超时：防慢速握手长期占用连接配额（slowloris 式耗尽）。
     let tls = tokio::time::timeout(std::time::Duration::from_secs(15), acceptor.accept(socket))
         .await
@@ -144,6 +183,17 @@ async fn handle(
         .and_then(|certs| certs.first())
         .and_then(|cert| crate::tls::cert_device_id(cert.as_ref()))
         .unwrap_or_default();
+    // P2P 会话绑定：证书 DID 必须正是会话对端，期望不符在进入代理前拒绝
+    // （内层 mTLS 的 PeerClientVerifier 只验结构合法，不验具体身份），
+    // 防止任意持证者借会话通道冒充会话对端。
+    if let Some(expected) = expected_did {
+        if did.is_empty() || did != expected {
+            return Err("P2P 证书身份与会话对端不一致，拒绝".to_string());
+        }
+    }
+    if let Some(cb) = on_authenticated {
+        cb();
+    }
     let signed_did = if did.is_empty() {
         String::new()
     } else {

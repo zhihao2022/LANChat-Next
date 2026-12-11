@@ -321,6 +321,33 @@ h2::before {
 	transition: all 0.3s ease;
 }
 
+/* 传输方式标签：复用 .user-status 的 pill 外观 */
+.user-transport {
+	font-size: 9px;
+	font-weight: 800;
+	letter-spacing: 0.8px;
+	padding: 2px 6px;
+	border-radius: 4px;
+	margin-left: 8px;
+	display: inline-block;
+	transition: all 0.3s ease;
+	background: rgba(98, 114, 164, 0.2);
+	color: #6272a4;
+	border: 1px solid rgba(98, 114, 164, 0.3);
+}
+
+.user-transport[data-transport="p2p"] {
+	background: rgba(189, 147, 249, 0.15);
+	color: var(--primary);
+	border: 1px solid rgba(189, 147, 249, 0.35);
+}
+
+.user-transport.user-transport-warn {
+	background: rgba(255, 184, 108, 0.18);
+	color: #ffb86c;
+	border: 1px solid rgba(255, 184, 108, 0.45);
+}
+
 /* 当处于离线状态时，激活标签外观 */
 .offline .user-status {
 	background: rgba(98, 114, 164, 0.2);
@@ -884,6 +911,90 @@ h2::before {
 	font-family: sans-serif !important;
 }
 
+.settings-panel,
+.p2p-panel {
+	max-height: 85vh;
+	overflow-y: auto;
+}
+
+.p2p-hint {
+	font-size: 12px;
+	color: #888;
+	margin-bottom: 12px;
+}
+
+#p2p-signaling-input,
+#p2p-stun-input,
+#p2p-invite-output,
+#p2p-invite-input {
+	width: 100%;
+	background: rgba(0, 0, 0, 0.25);
+	border: 2px solid transparent;
+	color: #fff;
+	padding: 12px;
+	border-radius: 8px;
+	box-sizing: border-box;
+	transition: 0.3s;
+	font-size: 14px;
+	margin-bottom: 12px;
+	font-family: inherit;
+}
+
+#p2p-invite-output,
+#p2p-invite-input {
+	resize: vertical;
+	word-break: break-all;
+}
+
+#p2p-signaling-input:focus,
+#p2p-stun-input:focus,
+#p2p-invite-output:focus,
+#p2p-invite-input:focus {
+	background: rgba(0, 0, 0, 0.4);
+	border-color: var(--primary);
+	outline: none;
+}
+
+.p2p-action-btn {
+	flex: 1;
+	height: 44px;
+	padding: 0 16px;
+	background: rgba(98, 114, 164, 0.2);
+	color: var(--primary) !important;
+	border: 1px solid rgba(189, 147, 249, 0.3);
+	border-radius: 8px;
+	cursor: pointer;
+	font-weight: 600;
+	transition: 0.3s;
+	white-space: nowrap;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+}
+
+.p2p-action-btn:hover {
+	background: var(--primary);
+	color: #fff;
+}
+
+.p2p-import-result {
+	font-size: 13px;
+	word-break: break-all;
+	white-space: pre-wrap;
+	margin-top: 8px;
+}
+
+.p2p-status-item {
+	padding: 6px 0;
+	border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+	font-size: 13px;
+	word-break: break-all;
+}
+
+#peer-transport-badge.p2p-failed {
+	color: #ffb86c;
+}
+
 @keyframes popIn {
 	from {
 		opacity: 0;
@@ -1186,6 +1297,7 @@ h2::before {
 
 #save-name-btn,
 #save-settings-btn,
+#save-p2p-btn,
 #save-peer-btn,
 #apply-theme-btn {
 	flex: 1;
@@ -1208,6 +1320,7 @@ h2::before {
 
 #cancel-name-btn,
 #cancel-settings-btn,
+#cancel-p2p-btn,
 #cancel-peer-btn,
 #cancel-theme-btn {
 	flex: 1;
@@ -1230,6 +1343,7 @@ h2::before {
 
 #cancel-name-btn:hover,
 #cancel-settings-btn:hover,
+#cancel-p2p-btn:hover,
 #cancel-peer-btn:hover,
 #cancel-theme-btn:hover {
 	background: rgba(255, 255, 255, 0.05);

@@ -21,10 +21,20 @@ pub mod heartbeat;
 pub mod identity;
 pub mod models;
 pub mod network;
+#[cfg(feature = "p2p")]
+pub mod p2p;
 pub mod pathsafe;
 pub mod peers;
+#[cfg(feature = "p2p")]
+pub mod signaling;
+pub mod signaling_proto;
 pub mod tls;
 pub mod tls_proxy;
+#[cfg(feature = "p2p")]
+pub mod transport;
+#[cfg(not(feature = "p2p"))]
+#[path = "transport_disabled.rs"]
+pub mod transport;
 pub mod trust;
 pub mod utils;
 pub mod web_server;
@@ -116,6 +126,14 @@ pub fn run() {
             commands::clear_notification,
             commands::get_notifications_enabled,
             commands::set_notifications_enabled,
+            commands::get_p2p_settings,
+            commands::update_p2p_settings,
+            commands::create_p2p_invite,
+            commands::import_p2p_invite,
+            commands::connect_p2p_peer,
+            commands::disconnect_p2p_peer,
+            commands::remove_p2p_peer,
+            commands::get_p2p_statuses,
             commands::request_permission_on_android,
             commands::start_tray_flash,
             commands::stop_tray_flash,
