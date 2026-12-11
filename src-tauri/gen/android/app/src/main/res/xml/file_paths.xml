@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-  <external-path name="my_images" path="." />
+  <!-- 仅应用专属根：禁止把整个外部存储（external-path "."）暴露给 FileProvider。 -->
   <cache-path name="my_cache_images" path="." />
-  <external-path name="external_files" path="." />
+  <external-files-path name="external_files" path="." />
   <files-path name="internal_files" path="." />
 </paths>

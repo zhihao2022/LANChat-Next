@@ -93,7 +93,19 @@ impl Identity {
     /// 目录不存在会创建；私钥存在但证书缺失时用同一私钥重签（`device_id` 不变）。
     pub fn load_or_create(data_dir: &Path) -> Result<Self, IdentityError> {
         let dir = data_dir.join(IDENTITY_DIR);
-        std::fs::create_dir_all(&dir)?;
+        if !dir.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let _ = std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&dir);
+            }
+            if !dir.exists() {
+                std::fs::create_dir_all(&dir)?;
+            }
+        }
         restrict_dir_permissions(&dir);
 
         let key_path = dir.join(KEY_FILE);
@@ -107,7 +119,7 @@ impl Identity {
                 let der = key
                     .to_pkcs8_der()
                     .map_err(|e| IdentityError::BadKey(e.to_string()))?;
-                std::fs::write(&key_path, der.as_bytes())?;
+                write_private_file(&key_path, der.as_bytes())?;
                 restrict_file_permissions(&key_path);
                 key
             }
@@ -118,12 +130,21 @@ impl Identity {
 
         let verifying = signing.verifying_key();
 
-        // 证书：有就复用（避免每次启动都改文件），没有就用当前私钥重签。
-        let cert_der = match std::fs::read(&cert_path) {
-            Ok(bytes) if is_plausible_cert(&bytes) => bytes,
-            _ => {
+        // 证书复用条件：能解析、SPKI 与当前私钥一致、且剩余有效期 > 30 天。
+        // 私钥被删/回滚而旧证书残存时旧逻辑会把新私钥配旧公钥证书、身份
+        // 永久损坏；不一致时以当前私钥重签并覆盖（device_id 随新私钥变化，
+        // 与「删密钥=新设备」语义一致）。
+        let expected_did = device_id_of_public_key(&verifying.to_bytes());
+        let reusable = std::fs::read(&cert_path)
+            .ok()
+            .filter(|bytes| is_plausible_cert(bytes))
+            .filter(|bytes| crate::tls::cert_device_id(bytes).as_deref() == expected_did.as_deref())
+            .filter(|bytes| cert_valid_long_enough(bytes));
+        let cert_der = match reusable {
+            Some(bytes) => bytes,
+            None => {
                 let der = self_sign(&signing, &verifying)?;
-                std::fs::write(&cert_path, &der)?;
+                write_private_file(&cert_path, &der)?;
                 der
             }
         };
@@ -410,6 +431,40 @@ fn spki_der_of(vk: &VerifyingKey) -> Vec<u8> {
 ///
 /// 只用来决定「复用已有证书还是重签」，不做完整解析；真正的证书解析
 /// 交给 rustls / x509-parser。
+/// 以仅当前用户可读的模式写入文件（Unix 创建即 0600，避免「先默认权限
+/// 写完再收紧」的窗口；非 Unix 平台退回普通写入，靠目录 ACL）。
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), IdentityError> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::write(path, bytes)?)
+    }
+}
+
+/// 证书剩余有效期是否超过 30 天（临界过期时重签，避免自身/对端握手失败）。
+fn cert_valid_long_enough(cert_der: &[u8]) -> bool {
+    let Ok((_, parsed)) = x509_parser::parse_x509_certificate(cert_der) else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    parsed.validity().not_after.timestamp() > now + 30 * 24 * 3600
+}
+
 fn is_plausible_cert(bytes: &[u8]) -> bool {
     bytes.len() > 64 && bytes[0] == 0x30 && bytes[1] == 0x82
 }
@@ -631,6 +686,12 @@ mod tests {
         // 证书还在，但私钥没了 → 必须生成新密钥（并因指纹不符而视为新身份）
         let b = Identity::load_or_create(dir.path()).unwrap();
         assert_ne!(a.device_id(), b.device_id(), "删密钥后 device_id 必须变化");
+        // 回归：旧证书必须被以新私钥重签覆盖——证书导出指纹等于新身份，
+        // 否则 TLS 出示旧公钥证书却用新私钥握手，pin 全部失败、身份损坏。
+        assert_eq!(
+            crate::tls::cert_device_id(b.cert_der()),
+            Some(b.device_id())
+        );
     }
 
     #[test]

@@ -391,10 +391,12 @@ pub async fn get_downloading_file(
 /// 按 sender_msg_id 查询当前正在下载的文件名（多文件并发隔离）
 pub async fn get_downloading_file_by_sender_msg_id(
     pool: &sqlx::Pool<sqlx::Sqlite>,
+    sender_id: &str,
     sender_msg_id: &str,
 ) -> Result<Option<String>, String> {
-    let row = sqlx::query("SELECT content FROM messages WHERE sender_msg_id = ? AND msg_type = 'file' AND file_status = 'downloading' ORDER BY id DESC LIMIT 1")
+    let row = sqlx::query("SELECT content FROM messages WHERE sender_msg_id = ? AND sender_id = ? AND msg_type = 'file' AND file_status = 'downloading' ORDER BY id DESC LIMIT 1")
         .bind(sender_msg_id)
+        .bind(sender_id)
         .fetch_optional(pool)
         .await
         .map_err(|e| format!("查询文件失败: {}", e))?;
@@ -686,26 +688,19 @@ pub async fn get_all_file_messages(
     Ok(rows)
 }
 
-/// 查询待接收的文件（通过文件路径模糊匹配）
+/// 查询待接收的文件（通过文件路径模糊匹配）。返回 (file_path, content, sender_id)，
+/// sender_id 供调用方做信任门禁。调用方需转义 pattern 中的 %/_ 并声明 ESCAPE。
 pub async fn get_pending_file_by_path(
     pool: &sqlx::Pool<sqlx::Sqlite>,
     path_pattern: &str,
-) -> Result<Option<(String, String)>, String> {
-    println!("[DB] 查询待接收文件: 路径模式={}", path_pattern);
-
-    let row = sqlx::query_as::<_, (String, String)>(
-        "SELECT file_path, content FROM messages WHERE file_path LIKE ? AND file_status = 'pending'"
+) -> Result<Option<(String, String, String)>, String> {
+    let row = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT file_path, content, sender_id FROM messages WHERE file_path LIKE ? ESCAPE '\' AND file_status = 'pending'"
     )
     .bind(path_pattern)
     .fetch_optional(pool)
     .await
     .map_err(|e| format!("查询文件失败: {}", e))?;
-
-    if let Some((path, name)) = &row {
-        println!("[DB] 找到待接收文件: {} ({})", name, path);
-    } else {
-        println!("[DB] 未找到待接收文件");
-    }
 
     Ok(row)
 }

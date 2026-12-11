@@ -62,11 +62,17 @@ impl PeerManager {
             .write()
             .map_err(|_| "peer 表锁中毒".to_string())?;
         for (id, name, addr, _last_seen, is_offline, available_memory_mb) in users {
+            // S6 fail-closed 配套：用持久化地址为 TLS pin 表种子化，
+            // 使重启后首个心跳到达前也能校验对端证书（不依赖内存 pin 的运气）。
+            if !addr.is_empty() {
+                crate::tls::set_pin(&addr, &id);
+            }
             let peer = Peer {
                 id: id.clone(),
                 name,
                 addr,
-                last_seen: _last_seen as u64,
+                // DB 里的负时间戳钳为 0，避免回绕成永不 stale 的「幽灵 peer」。
+                last_seen: u64::try_from(_last_seen).unwrap_or(0),
                 is_offline,
                 available_memory_mb,
                 missed_beats: 0,
@@ -93,6 +99,12 @@ impl PeerManager {
         available_memory_mb: u64,
     ) -> bool {
         let now = now_secs();
+        // 纵深防御：调用方（discovery）已在验签后限制字段，这里再设上限，
+        // 防止未来新增调用方把未校验的网络字段直接写入内存表。
+        if id.is_empty() || id.len() > 128 || addr.len() > 256 {
+            return false;
+        }
+        let name: String = name.chars().take(128).collect();
 
         let mut peers = match self.peers.write() {
             Ok(p) => p,

@@ -378,6 +378,16 @@ async fn handle_heartbeat(
     )
     .await;
 
+    // 数据库错误（observe Failed）：不采纳地址、不写 pin、不触发补发。
+    // 此前 Failed 被映射为 Tofu 继续采纳，忙锁/竞态时会对端无记录却已上线。
+    if matches!(outcome, crate::trust::ObserveOutcome::Failed(_)) {
+        eprintln!(
+            "[discovery][WARN] 对端 {} 信任表写入失败，忽略其心跳",
+            hb.device_id
+        );
+        return;
+    }
+
     // 换钥或已撤销的设备：心跳可以收下（便于用户看到告警），但不采纳任何状态。
     if !outcome.allows_connection() {
         eprintln!(
@@ -578,6 +588,8 @@ pub async fn start_listening(
                 .await;
             }
             _ = ticker.tick() => {
+                // 周期清理过期 nonce 条目（此前仅在缓存满时惰性清理）。
+                nonces.prune(heartbeat::now_secs());
                 let offline_ids = peer_manager.tick_heartbeats(HEARTBEAT_OFFLINE_TIMEOUT);
                 for id in offline_ids {
                     // 先取快照写 DB，再从内存彻底移除：历史记录仍可见 is_offline。

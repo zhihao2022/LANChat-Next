@@ -18,6 +18,9 @@ class FdContentProvider : ContentProvider() {
 
         @JvmStatic
         external fun nativeGetFileSize(msgId: Long): Long
+
+        @JvmStatic
+        external fun nativeGetFileName(msgId: Long): String?
     }
 
     override fun onCreate(): Boolean = true
@@ -27,20 +30,20 @@ class FdContentProvider : ContentProvider() {
      * URI 格式: content://com.lanchat.next.fdprovider/{msg_id}/{file_name}
      */
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        // 只读 Provider：拒绝一切非 "r" 打开模式（防写模式语义混乱）。
+        if (mode != "r") {
+            throw FileNotFoundException("read-only provider")
+        }
         val msgIdStr = uri.pathSegments.firstOrNull()
             ?: throw FileNotFoundException("URI path is empty")
         val msgId = msgIdStr.toLongOrNull()
             ?: throw FileNotFoundException("Invalid msgId: $msgIdStr")
 
-        println("[FdContentProvider] openFile: msgId=$msgId")
-
         val fd = nativeGetClonedFd(msgId)
         if (fd < 0) {
-            println("[FdContentProvider] FD not found for msgId=$msgId")
             throw FileNotFoundException("File expired or app was restarted")
         }
 
-        println("[FdContentProvider] adoptFd: fd=$fd for msgId=$msgId")
         return ParcelFileDescriptor.adoptFd(fd)
     }
 
@@ -57,7 +60,11 @@ class FdContentProvider : ContentProvider() {
     ): Cursor? {
         val msgIdStr = uri.pathSegments.firstOrNull() ?: return null
         val msgId = msgIdStr.toLongOrNull() ?: return null
-        val fileName = uri.lastPathSegment ?: "shared_file"
+        // 优先用 Rust 缓存中的真实文件名；调用方段名仅作兜底并净化为基名。
+        val segmentName = uri.lastPathSegment ?: "shared_file"
+        val safeSegment = segmentName.substringAfterLast('/').substringAfterLast('\\')
+        val fileName = nativeGetFileName(msgId)?.takeIf { it.isNotBlank() }
+            ?: safeSegment.ifBlank { "shared_file" }
 
         val fileSize = nativeGetFileSize(msgId)
         if (fileSize < 0) return null // 缓存已失效

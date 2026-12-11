@@ -196,7 +196,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
 
     let mut offset = 0;
-    let mut chunk_index = 0;
+    let mut chunk_index: usize = 0;
     let start_time = std::time::Instant::now();
 
     loop {
@@ -255,7 +255,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
 
         println!(
             "[Command] 上传分块 {}/{}, 大小: {} 字节",
-            chunk_index + 1,
+            chunk_index.saturating_add(1),
             total_chunks,
             n
         );
@@ -362,7 +362,8 @@ use std::os::unix::io::FromRawFd;
 pub async fn close_android_fd(#[allow(unused_variables)] fd: i32) {
     #[cfg(target_os = "android")]
     {
-        if fd >= 0 {
+        // fd < 3 为标准输入/输出/错误，永不合法，拒绝关闭。
+        if fd >= 3 {
             // 在 Rust 中，使用 from_raw_fd 接管 FD 的所有权。
             // 当这个 block 结束时，_file 会被 drop，Rust 会自动安全地调用底层的 close(fd)
             unsafe {
@@ -418,10 +419,19 @@ pub async fn update_settings(
     auto_download: Option<bool>,
 ) -> Result<(), String> {
     if let Some(path) = download_path {
+        // 路径必须是绝对路径且非 UNC：拒绝相对路径与网络共享，
+        // 避免把接收文件/数据库落到不可信共享目录。
+        let is_abs = std::path::Path::new(&path).is_absolute() && !path.starts_with("\\\\");
+        if !is_abs {
+            return Err("下载路径必须是绝对路径（不能是网络共享）".to_string());
+        }
         crate::db::update_download_path(&state.pool, path).await?;
     }
     if let Some(ref p) = port {
         let port_num: u16 = p.parse().map_err(|_| "Invalid port".to_string())?;
+        if port_num == 0 {
+            return Err("端口不能为 0".to_string());
+        }
         #[cfg(target_os = "android")]
         {
             crate::db::set_port(&state.pool, port_num).await?;
@@ -436,6 +446,8 @@ pub async fn update_settings(
             let mut cfg = crate::config_file::read_config();
             if path.is_empty() {
                 cfg.db_path = None;
+            } else if !std::path::Path::new(&path).is_absolute() || path.starts_with("\\\\") {
+                return Err("数据库路径必须是绝对路径（不能是网络共享）".to_string());
             } else {
                 cfg.db_path = Some(path);
             }
@@ -486,6 +498,45 @@ pub async fn update_my_name(state: State<'_, DbState>, new_name: String) -> Resu
 
     // 返回更新后的名字
     Ok(new_name)
+}
+
+/// 文件传输信任门禁：目标设备须为用户已确认的 Trusted（TOFU 未确认、
+/// 已撤销、或无记录一律拒绝）。文本消息不受此限。
+async fn ensure_peer_trusted(pool: &sqlx::Pool<sqlx::Sqlite>, peer_id: &str) -> Result<(), String> {
+    match crate::trust::get(pool, peer_id).await {
+        Ok(Some(rec)) if rec.trust_state.allows_file_transfer() => Ok(()),
+        _ => Err("请先在对话中确认对方设备后才能发送文件".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn get_peer_trust(
+    state: State<'_, DbState>,
+    peer_id: String,
+) -> Result<serde_json::Value, String> {
+    match crate::trust::get(&state.pool, &peer_id).await {
+        Ok(Some(rec)) => Ok(serde_json::json!({
+            "success": true,
+            "state": rec.trust_state.as_str(),
+            "device_id": rec.peer_id,
+            "short_fingerprint": crate::trust::display_fingerprint(&rec.peer_id),
+            "display_name": rec.display_name,
+        })),
+        Ok(None) => Ok(serde_json::json!({
+            "success": false,
+            "state": "unknown",
+            "error": "未找到该设备的身份记录"
+        })),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+pub async fn confirm_peer_trust(state: State<'_, DbState>, peer_id: String) -> Result<(), String> {
+    if !crate::trust::is_valid_peer_id(&peer_id) {
+        return Err("device_id 格式非法".to_string());
+    }
+    crate::trust::mark_trusted(&state.pool, &peer_id).await
 }
 
 #[tauri::command]
@@ -609,6 +660,26 @@ pub async fn send_file(
         "[Command] 收到发送文件请求: {} -> {} ({})",
         file_path, peer_addr, peer_id
     );
+
+    // 文件门禁：只有用户已确认（Trusted）的对端可被发起文件传输；
+    // 离线挂起同样需要先确认（防未确认设备经补发队列绕过门禁）。
+    ensure_peer_trusted(&state.pool, &peer_id).await?;
+
+    // 地址纠正：以后端 peer 表为准（与 send_message 同一模式）。
+    // 此前 auto_download 探测与 offer 都用前端给的 peer_addr，
+    // 与 peer_id 不一致时会向错误端点发起 mTLS 请求/投递 offer。
+    {
+        let peers = peer_state.manager.get_all_peers();
+        if let Some(p) = peers.iter().find(|p| p.id == peer_id) {
+            if p.addr != peer_addr {
+                println!(
+                    "[Command] 🛡️ 拦截到过期文件目标 IP，后端强行纠正: {} -> {}",
+                    peer_addr, p.addr
+                );
+                peer_addr = p.addr.clone();
+            }
+        }
+    }
 
     // 处理 file:// URI 格式
     let actual_path = if let Some(path_without_prefix) = file_path.strip_prefix("file://") {
@@ -1056,44 +1127,32 @@ pub async fn request_storage_permission() -> Result<bool, String> {
     }
 }
 
-#[tauri::command]
-pub async fn save_file_message(
-    state: State<'_, DbState>,
-    peer_id: String,
-    file_name: String,
-    file_size: usize,
-    file_path: String,
-    status: String,
-) -> Result<i64, String> {
-    println!(
-        "[Command] 文件: {}, 大小: {}, 状态: {}",
-        file_name, file_size, status
-    );
-
-    // 使用数据库层的函数
-    crate::db::save_file_message(
-        &state.pool,
-        peer_id,
-        file_name,
-        file_size,
-        file_path,
-        status,
-        "sent".to_string(),
-    )
-    .await
-}
+// 注：原 save_file_message IPC 命令已删除——前端无任何调用点，
+/// 它却能向任意 peer/路径/状态写入文件消息记录，是无谓的攻击面。
+/// 内部记录写入直接走 db::save_file_message（各发送路径已在用）。
 #[cfg(feature = "desktop")]
 #[tauri::command]
 #[cfg_attr(target_os = "android", allow(unused_variables))]
-pub async fn open_file_location(app: tauri::AppHandle, file_path: String) -> Result<(), String> {
+pub async fn open_file_location(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    file_path: String,
+) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
         use tauri_plugin_opener::OpenerExt;
 
-        println!("[Command] 打开文件位置: {}", file_path);
+        // 目录白名单：只能打开下载目录内的文件位置（此前任意路径透传）。
+        let download_path = crate::db::get_download_path(&state.pool).await?;
+        let root =
+            std::fs::canonicalize(&download_path).map_err(|_| "下载目录不可用".to_string())?;
+        let canon = std::fs::canonicalize(&file_path).map_err(|_| "文件不存在".to_string())?;
+        if !canon.starts_with(&root) {
+            return Err("文件不在下载目录内".to_string());
+        }
 
         app.opener()
-            .reveal_item_in_dir(&file_path)
+            .reveal_item_in_dir(&canon)
             .map_err(|e| format!("打开文件位置失败: {}", e))?;
 
         println!("[Command] ✓ 文件位置已打开");
@@ -1265,7 +1324,7 @@ pub async fn send_file_from_fd(
     state: State<'_, DbState>,
     peer_state: State<'_, PeerState>,
     #[allow(non_snake_case)] peerId: String,
-    #[allow(non_snake_case)] peerAddr: String,
+    #[allow(non_snake_case, unused_mut)] mut peerAddr: String,
     #[allow(non_snake_case)] fileName: String,
     #[allow(non_snake_case)] fileSize: usize,
     fd: i32,
@@ -1280,6 +1339,23 @@ pub async fn send_file_from_fd(
     {
         use crate::android_fd::AndroidFile;
         use std::os::unix::io::IntoRawFd;
+
+        // fd < 3 为标准 IO，永不合法；随后接管所有权前先做信任门禁与地址纠正。
+        // 注：fd 来源登记表尚不存在（Kotlin 经 evaluateJavascript 直接注入
+        // fd 全局变量），完全防伪造需 Kotlin 侧注册改造，属残余风险，
+        // 见最终审查报告；此处不设登记门禁以免破坏已验证的 SAF/分享发送。
+        if fd < 3 {
+            return Err("无效的文件描述符".to_string());
+        }
+        ensure_peer_trusted(&state.pool, &peerId).await?;
+        {
+            let peers = peer_state.manager.get_all_peers();
+            if let Some(p) = peers.iter().find(|p| p.id == peerId) {
+                if p.addr != peerAddr {
+                    peerAddr = p.addr.clone();
+                }
+            }
+        }
 
         // ── 检查接收端是否离线 ──
         let is_offline_now = {
@@ -1511,23 +1587,63 @@ pub async fn send_file_from_fd(
     }
 }
 
+/// 解析可分享/可打开的目标：fd: 必须来自 FD 缓存（msg_id 严格解析 +
+/// 缓存文件名净化编码）；content:// 透传（SAF 持久化授权由系统管理）；
+/// 普通路径必须 canonicalize 后落在下载目录或应用数据目录内。
+#[cfg(target_os = "android")]
+async fn resolve_shareable_target(
+    app: &AppHandle,
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    raw: &str,
+) -> Result<String, String> {
+    if let Some(rest) = raw.strip_prefix("fd:") {
+        let msg_id: i64 = rest.parse().map_err(|_| "fd: 路径非法".to_string())?;
+        if msg_id <= 0 {
+            return Err("fd: 路径非法".to_string());
+        }
+        let file_name =
+            crate::android_fd::get_cached_file_name(msg_id).unwrap_or_else(|| "file".to_string());
+        let safe_name = std::path::Path::new(&file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        return Ok(format!(
+            "content://com.lanchat.next.fdprovider/{}/{}",
+            msg_id,
+            urlencoding::encode(safe_name)
+        ));
+    }
+    if raw.starts_with("content://") {
+        return Ok(raw.to_string());
+    }
+    let canon = std::fs::canonicalize(raw).map_err(|_| "文件不存在".to_string())?;
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dl) = crate::db::get_download_path(pool).await {
+        if let Ok(c) = std::fs::canonicalize(&dl) {
+            roots.push(c);
+        }
+    }
+    if let Ok(ad) = app.path().app_data_dir() {
+        if let Ok(c) = std::fs::canonicalize(&ad) {
+            roots.push(c);
+        }
+    }
+    if roots.iter().any(|r| canon.starts_with(r)) {
+        Ok(canon.to_string_lossy().to_string())
+    } else {
+        Err("文件不在应用允许的目录内".to_string())
+    }
+}
+
 // 分享文件到其他应用（仅 Android）
 #[cfg(target_os = "android")]
 #[tauri::command]
 pub async fn share_file_to_other_app(
+    app: AppHandle,
+    state: State<'_, DbState>,
     #[allow(non_snake_case)] filePath: String,
 ) -> Result<(), String> {
-    // 🌟 fd: 路径 → 转为自定义 FdContentProvider 的 URI，零拷贝分享
-    let final_path = if filePath.starts_with("fd:") {
-        let msg_id = &filePath[3..];
-        let msg_id_i64: i64 = msg_id.parse().unwrap_or(0);
-        // 从 FD 缓存中获取文件名，让第三方 App 能识别文件类型
-        let file_name = crate::android_fd::get_cached_file_name(msg_id_i64)
-            .unwrap_or_else(|| "file".to_string());
-        format!("content://com.lanchat.next.fdprovider/{msg_id}/{file_name}")
-    } else {
-        filePath.clone()
-    };
+    let final_path = resolve_shareable_target(&app, &state.pool, &filePath).await?;
 
     println!("[Command] 准备分享文件到其他应用: {}", final_path);
 
@@ -1553,19 +1669,14 @@ pub async fn share_file_to_other_app(
 // 用对应应用打开文件（仅 Android）
 #[cfg(target_os = "android")]
 #[tauri::command]
-pub async fn open_file_in_android(#[allow(non_snake_case)] filePath: String) -> Result<(), String> {
-    // fd:{msg_id} → FdContentProvider URI，与 share_file_to_other_app 对齐。
-    // 已发送文件的路径存的就是 fd:{msg_id}，以前直接传给 Kotlin 会被当作
-    // 文件系统路径，File("fd:...").exists() 为 false 后静默返回，点了没反应。
-    let final_path = if filePath.starts_with("fd:") {
-        let msg_id = &filePath[3..];
-        let msg_id_i64: i64 = msg_id.parse().unwrap_or(0);
-        let file_name = crate::android_fd::get_cached_file_name(msg_id_i64)
-            .unwrap_or_else(|| "file".to_string());
-        format!("content://com.lanchat.next.fdprovider/{msg_id}/{file_name}")
-    } else {
-        filePath.clone()
-    };
+pub async fn open_file_in_android(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    #[allow(non_snake_case)] filePath: String,
+) -> Result<(), String> {
+    // fd:{msg_id} → FdContentProvider URI，与 share_file_to_other_app 对齐
+    // （同一白名单校验）；已发送文件的路径存的就是 fd:{msg_id}。
+    let final_path = resolve_shareable_target(&app, &state.pool, &filePath).await?;
 
     println!("[Command] 准备打开文件: {}", final_path);
 
@@ -1634,13 +1745,7 @@ pub async fn read_clipboard_files() -> Result<Vec<String>, String> {
 
             let temp_dir = std::env::temp_dir();
             // 生成唯一文件名
-            let file_name = format!(
-                "screenshot_{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-            );
+            let file_name = format!("screenshot_{}.png", uuid::Uuid::new_v4());
             let temp_path = temp_dir.join(file_name);
             let path_str = temp_path.to_string_lossy().to_string();
 
@@ -1697,13 +1802,7 @@ async fn try_read_wayland_clipboard() -> Result<Vec<String>, String> {
         let mut buffer = Vec::new();
         if pipe.read_to_end(&mut buffer).is_ok() {
             let temp_dir = std::env::temp_dir();
-            let file_name = format!(
-                "screenshot_{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-            );
+            let file_name = format!("screenshot_{}.png", uuid::Uuid::new_v4());
             let temp_path = temp_dir.join(file_name);
 
             if std::fs::write(&temp_path, &buffer).is_ok() {
@@ -1804,6 +1903,8 @@ pub async fn add_custom_peer(
     state: tauri::State<'_, crate::db::DbState>,
     peer: String,
 ) -> Result<(), String> {
+    // 后端独立校验（前端校验可被绕过）：非法地址不入库、不发心跳。
+    let peer = crate::utils::validate_custom_peer_addr(&peer)?;
     crate::db::add_custom_peer(&state.pool, &peer).await
 }
 
@@ -1818,20 +1919,35 @@ pub async fn remove_custom_peer(
 #[tauri::command]
 pub async fn request_file(
     state: tauri::State<'_, crate::db::DbState>,
+    peer_state: State<'_, PeerState>,
     sender_addr: String,
     sender_msg_id: i64,
 ) -> Result<(), String> {
-    println!(
-        "[手动下载] 桌面端接收端请求文件: msg_id={}, 发送端地址={}",
-        sender_msg_id, sender_addr
-    );
+    // 地址解析：前端给的发送方地址必须与后端已认证 peer 表中的记录完全
+    // 一致，再以该记录的 device_id 过信任门禁（不再直接信任前端地址）。
+    let sender_peer = peer_state
+        .manager
+        .get_all_peers()
+        .into_iter()
+        .find(|p| p.addr == sender_addr);
+    let Some(sender_peer) = sender_peer else {
+        return Err("发送方不在已知设备表中".to_string());
+    };
+    if ensure_peer_trusted(&state.pool, &sender_peer.id)
+        .await
+        .is_err()
+    {
+        return Err("请先确认对方设备后才能接收文件".to_string());
+    }
+    let target_addr = sender_peer.addr.clone();
+    println!("[手动下载] 桌面端接收端请求文件: msg_id={}", sender_msg_id);
     let my_id = crate::db::get_user_id(&state.pool).await?;
     let req_msg = serde_json::json!({
         "msg_type": "file_request",
         "sender_msg_id": sender_msg_id,
         "from_id": my_id,
     });
-    crate::network::messaging::send_json_via_ws(&sender_addr, &req_msg.to_string()).await
+    crate::network::messaging::send_json_via_ws(&target_addr, &req_msg.to_string()).await
 }
 
 #[tauri::command]
@@ -1904,7 +2020,16 @@ pub fn show_notification(
     #[cfg(target_os = "linux")]
     {
         // Linux 用 notify-send，参数以 argv 方式传入，不经过 shell，无注入面。
+        // 标题/正文先截断并去掉控制字符；加 "--" 分隔，防止以 "-" 开头时
+        // 被解析成选项。
+        let title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let body: String = body.chars().filter(|c| !c.is_control()).take(500).collect();
         let _ = std::process::Command::new("notify-send")
+            .arg("--")
             .arg(&title)
             .arg(&body)
             .spawn();

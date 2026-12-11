@@ -379,6 +379,45 @@ function initChat() {
 }
 
 // 打开聊天
+// 信任状态徽章：未确认（TOFU）时仅文本可用，文件传输被门禁拒绝；
+// 点击后展示设备指纹供用户与对端设备比对，确认后恢复文件传输。
+async function refreshPeerTrustBadge(peer) {
+  const badge = document.getElementById("peer-trust-badge");
+  if (!badge) return;
+  if (!peer || !peer.id) {
+    badge.style.display = "none";
+    return;
+  }
+  try {
+    const info = await apiGetPeerTrust(peer.id);
+    if (!info || info.state === "trusted") {
+      badge.style.display = "none";
+      badge.onclick = null;
+      return;
+    }
+    const label =
+      info.state === "revoked"
+        ? "⚠ 设备已被撤销"
+        : info.state === "unknown"
+          ? "⚠ 身份未知"
+          : "未确认设备（仅文本）";
+    badge.textContent = label;
+    badge.style.display = "inline";
+    badge.onclick = () => {
+      const fp = info.short_fingerprint || peer.id;
+      showConfirm(
+        `该设备的指纹为: ${fp}。请在对方设备上核对一致后再确认,确认后即可互传文件。`,
+        async () => {
+          await apiConfirmPeer(peer.id);
+          await refreshPeerTrustBadge(peer);
+        },
+      );
+    };
+  } catch (e) {
+    badge.style.display = "none";
+  }
+}
+
 function openChat(peer) {
   const chatContainer = document.getElementById("chat-container");
   if (!chatContainer) return;
@@ -407,10 +446,11 @@ function openChat(peer) {
   const chatMessages = document.getElementById("chat-messages");
 
   if (chatWithName) chatWithName.textContent = `${peer.name}`;
+  refreshPeerTrustBadge(peer);
   if (chatMessages) chatMessages.innerHTML = ""; // 加载前清空
 
   // 4. 消除红点和高亮
-  const userLi = document.querySelector(`#user-list li[data-id="${peer.id}"]`);
+  const userLi = document.querySelector(`#user-list li[data-id="${cssEscape(peer.id)}"]`);
   if (userLi) {
     userLi.classList.remove("has-unread");
     updateTrayFlash();
@@ -570,7 +610,7 @@ function addMessageToChat(message, isSent) {
   // 如果 ID 依然是无效的，坚决不渲染到 DOM，防止产生无法选中的"僵尸"气泡
   if (!message.id || message.id === "null") return;
   const chatMessages = document.getElementById("chat-messages");
-  const existing = chatMessages.querySelector(`[data-msg-id="${message.id}"]`);
+  const existing = chatMessages.querySelector(`[data-msg-id="${cssEscape(message.id)}"]`);
   if (existing) {
     // 替换而非先删后加，避免并发时多条路径同时检测不到已有元素
     existing.replaceWith(createMessageElement(message, isSent));
@@ -589,7 +629,7 @@ function addMessageToChat(message, isSent) {
 function prependMessageToChat(message, isSent) {
   if (!message.id || message.id === "null") return;
   const chatMessages = document.getElementById("chat-messages");
-  const existing = chatMessages.querySelector(`[data-msg-id="${message.id}"]`);
+  const existing = chatMessages.querySelector(`[data-msg-id="${cssEscape(message.id)}"]`);
   if (existing) {
     existing.replaceWith(createMessageElement(message, isSent));
   } else {
@@ -601,7 +641,7 @@ function prependMessageToChat(message, isSent) {
 function updateStreamMessage(message) {
   if (!message.stream_id) return;
   const chatMessages = document.getElementById("chat-messages");
-  let container = chatMessages.querySelector(`[data-stream-id="${message.stream_id}"]`);
+  let container = chatMessages.querySelector(`[data-stream-id="${cssEscape(message.stream_id)}"]`);
 
   // 创建流式容器（首次）
   if (!container) {
@@ -705,7 +745,8 @@ function isImageFile(fileName) {
     ".gif",
     ".bmp",
     ".webp",
-    ".svg",
+    // .svg 不进图片预览白名单（按普通文件处理，避免在 WebView 内
+    //   以图片语义打开含脚本的 SVG）。
     ".ico",
   ];
   const lowerFileName = fileName.toLowerCase();
@@ -1093,26 +1134,20 @@ function createMessageElement(message, isSent) {
           apiGetMediaToken().then((token) => {
             img.src = `http://127.0.0.1:8888/api/media?uri=${
               encodeURIComponent(message.file_path)
-            }&token=${token}`;
+            }&token=${encodeURIComponent(token)}`;
           });
         } else {
           img.src = tauri.core.convertFileSrc(message.file_path);
         }
       } else if (message.file_id) {
-        img.src = `/api/download/${message.file_id}`;
+        img.src = `/api/download/${encodeURIComponent(message.file_id)}`;
       }
 
       img.alt = message.file_name || message.content;
       img.loading = "lazy";
       img.onerror = () => {
-        console.error(
-          "[Image] 加载失败:",
-          img.src,
-          "file_path:",
-          message.file_path,
-          "file_status:",
-          message.file_status,
-        );
+        // 安全：不把含媒体 token 的完整 URL 与文件路径打进日志。
+        console.error("[Image] 加载失败, file_status:", message.file_status);
         imgPreview.innerHTML = "";
         imgPreview.appendChild(createFileIcon(message));
       };
@@ -1157,6 +1192,7 @@ function createMessageElement(message, isSent) {
               body: JSON.stringify({
                 sender_addr: senderAddr,
                 sender_msg_id: senderMsgId,
+                sender_id: fromId,
               }),
             });
             if (!resp.ok) {
@@ -1374,7 +1410,7 @@ function createMessageElement(message, isSent) {
         }
       }
     } else {
-      console.log("[UI] 普通文本消息:", message.content.substring(0, 80), "...");
+      console.log("[UI] 普通文本消息 len=", message.content.length);
       // 普通文本
       const textSpan = document.createElement("span");
       textSpan.className = "message-text";
@@ -1478,9 +1514,7 @@ function createMessageElement(message, isSent) {
 
 // 接收到新消息
 function onReceiveMessage(message) {
-  console.debug("[UI] ========== onReceiveMessage 被调用 ==========");
-  console.debug("[UI] 消息内容:", JSON.stringify(message, null, 2));
-  console.debug("[UI] 当前聊天对象:", window.currentChatPeer);
+  console.debug("[UI] onReceiveMessage:", message.msg_type || "text");
 
   // ── file_status_update：更新已存在消息的文件状态（不渲染新消息） ──
   if (message.msg_type === "file_status_update") {
@@ -1488,7 +1522,7 @@ function onReceiveMessage(message) {
     const newStatus = message.file_status;
     if (senderMsgId) {
       const chatMessages = document.getElementById("chat-messages");
-      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${senderMsgId}"]`);
+      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(senderMsgId)}"]`);
       if (msgEl) {
         const statusDiv = msgEl.querySelector(".file-pending, .file-downloading, .file-uploading");
         if (newStatus === "invalid") {
@@ -1536,7 +1570,7 @@ function onReceiveMessage(message) {
     const senderMsgId = message.sender_msg_id;
     if (senderMsgId && message.speed_mb_s !== undefined) {
       const chatMessages = document.getElementById("chat-messages");
-      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${senderMsgId}"]`);
+      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(senderMsgId)}"]`);
       if (!msgEl) return;
       const statusDiv = msgEl.querySelector(".file-downloading, .file-uploading");
       if (statusDiv) {
@@ -1558,9 +1592,9 @@ function onReceiveMessage(message) {
   if (message.msg_type === "start_upload") {
     // 更新 UI 状态为上传中
     const chatMessages = document.getElementById("chat-messages");
-    let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${message.sender_msg_id}"]`);
+    let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(message.sender_msg_id)}"]`);
     if (!msgEl) {
-      msgEl = chatMessages?.querySelector(`[data-msg-id="${message.sender_msg_id}"]`);
+      msgEl = chatMessages?.querySelector(`[data-msg-id="${cssEscape(message.sender_msg_id)}"]`);
     }
     if (msgEl) {
       const statusDiv = msgEl.querySelector(".file-pending");
@@ -1597,7 +1631,7 @@ function onReceiveMessage(message) {
     if (message.is_streaming === false) {
       // 流式结束：给容器标记完成，不替换（容器已有所有段落块）
       const chatMessages = document.getElementById("chat-messages");
-      const container = chatMessages.querySelector(`[data-stream-id="${message.stream_id}"]`);
+      const container = chatMessages.querySelector(`[data-stream-id="${cssEscape(message.stream_id)}"]`);
       if (container) {
         if (message.id) {
           container.dataset.msgId = message.id;
@@ -1778,7 +1812,9 @@ async function sendFile(file) {
         const arrayBuffer = await file.arrayBuffer();
         const uint8Array = new Uint8Array(arrayBuffer);
         const tempDir = await tauri.path.tempDir();
-        const tempFilePath = await tauri.path.join(tempDir, file.name);
+        // 文件名只取基名（防混入路径分隔符逃出临时目录拼成子路径）。
+        const safeName = file.name.split(/[\\/]/).pop() || "file";
+        const tempFilePath = await tauri.path.join(tempDir, safeName);
         await tauri.fs.writeFile(tempFilePath, uint8Array);
 
         // 调用后端命令
@@ -1957,7 +1993,7 @@ function createToolResultBlock(output, isError) {
 // 下载文件
 async function downloadFile(fileId, fileName) {
   try {
-    const url = `/api/download/${fileId}`;
+    const url = `/api/download/${encodeURIComponent(fileId)}`;
 
     // 使用 fetch 来获取下载进度
     const response = await fetch(url);
@@ -1980,7 +2016,7 @@ async function downloadFile(fileId, fileName) {
       if (elapsed > 0) {
         const speed = receivedLength / (1024 * 1024) / elapsed;
         const chatMessages = document.getElementById("chat-messages");
-        const msgEl = chatMessages?.querySelector(`[data-msg-id="${fileId}"], [data-sender-msg-id="${fileId}"]`);
+        const msgEl = chatMessages?.querySelector(`[data-msg-id="${cssEscape(fileId)}"], [data-sender-msg-id="${cssEscape(fileId)}"]`);
         const statusDiv = msgEl?.querySelector(".file-downloading");
         if (statusDiv) {
           statusDiv.textContent = Math.round(speed) + " MB/s";
@@ -2639,11 +2675,11 @@ function applyTranslation() {
 
 // 同步语言 radio 选中状态
 function syncLangRadio() {
-  const radio = document.querySelector(`input[name="lang"][value="${currentLang}"]`);
+  const radio = document.querySelector(`input[name="lang"][value="${cssEscape(currentLang)}"]`);
   if (radio) {
     radio.checked = true;
     document.querySelectorAll(".lang-item").forEach(item => item.classList.remove("active"));
-    document.querySelector(`.lang-item[data-lang="${currentLang}"]`)?.classList.add("active");
+    document.querySelector(`.lang-item[data-lang="${cssEscape(currentLang)}"]`)?.classList.add("active");
   }
 }
 
@@ -2935,7 +2971,7 @@ function initDragAndDrop(chatContainer) {
       const senderMsgId = event.payload.sender_msg_id;
       if (!senderMsgId) return;
       const chatMessages = document.getElementById("chat-messages");
-      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${senderMsgId}"]`);
+      const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(senderMsgId)}"]`);
       const statusDiv = msgEl?.querySelector(".file-uploading");
       if (statusDiv) {
         statusDiv.textContent = Math.round(speed) + " MB/s";
@@ -3072,13 +3108,21 @@ function initPasteFile() {
         const filePaths = await tauri.core.invoke("read_clipboard_files");
 
         if (filePaths && filePaths.length > 0) {
-          console.log("[UI] 剪贴板中的文件路径:", filePaths);
           e.preventDefault(); // 阻止默认粘贴行为
 
-          // 使用零拷贝方式发送文件
-          for (const filePath of filePaths) {
-            await sendFileByPath(filePath);
-          }
+          // 发送前确认：列出将发送的文件名，用户确认后才发送，
+          // 防误粘贴把本机文件静默发给当前对端。
+          const names = filePaths.map((p) => String(p).split(/[\\/]/).pop() || p);
+          const shown = names.slice(0, 5).join("、");
+          const suffix = names.length > 5 ? ` 等共 ${names.length} 个文件` : "";
+          showConfirm(
+            `即将向 ${window.currentChatPeer.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
+            async () => {
+              for (const filePath of filePaths) {
+                await sendFileByPath(filePath);
+              }
+            },
+          );
           return;
         } else {
           console.log("[UI] 剪贴板中没有文件");
@@ -3103,27 +3147,30 @@ function initPasteFile() {
       return;
     }
 
-    let hasFile = false;
-
+    const files = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      console.log("[UI] 剪贴板项目类型:", item.type, item.kind);
-
       if (item.kind === "file") {
-        hasFile = true;
-        e.preventDefault(); // 阻止默认粘贴行为
-
         const file = item.getAsFile();
-        if (file) {
-          console.log("[UI] 粘贴的文件:", file.name, file.size, file.type);
-          await sendFile(file);
-        }
+        if (file) files.push(file);
       }
     }
 
-    if (hasFile) {
-      console.log("[UI] 已处理粘贴的文件");
-    }
+    if (files.length === 0) return;
+    e.preventDefault(); // 阻止默认粘贴行为
+
+    // 发送前确认（同桌面零拷贝分支）：列文件名，用户确认后才发送。
+    const names = files.map((f) => f.name);
+    const shown = names.slice(0, 5).join("、");
+    const suffix = names.length > 5 ? ` 等共 ${names.length} 个文件` : "";
+    showConfirm(
+      `即将向 ${window.currentChatPeer.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
+      async () => {
+        for (const file of files) {
+          await sendFile(file);
+        }
+      },
+    );
   });
 
   // 添加快捷键提示
@@ -3177,7 +3224,7 @@ function initScrollToBottomBtn() {
     }
     // 清除当前聊天的未读状态
     if (window.currentChatPeer) {
-      const userLi = document.querySelector(`#user-list li[data-id="${window.currentChatPeer.id}"]`);
+      const userLi = document.querySelector(`#user-list li[data-id="${cssEscape(window.currentChatPeer.id)}"]`);
       if (userLi) {
         userLi.classList.remove("has-unread");
         updateTrayFlash();

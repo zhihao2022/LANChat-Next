@@ -17,7 +17,8 @@ android {
     compileSdk = 36
     namespace = "com.lanchat.next"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "true"
+        // 明文流量由 network_security_config.xml 收敛到回环；占位符保持 false
+        manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.lanchat.next"
         minSdk = 24
         targetSdk = 36

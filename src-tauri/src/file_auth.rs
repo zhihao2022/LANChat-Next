@@ -4,8 +4,9 @@
 //! 全部位于 mTLS 代理之后。代理在握手期已用客户端证书的 SPKI 指纹校验过
 //! 设备身份，并把该 `device_id` 以可信请求头注入（见 `tls_proxy.rs`）。
 //! 本模块负责：
-//!   1. 从请求头取出可信 DID（拒绝格式非法者）；
-//!   2. 校验该 DID 在对等信任表中处于允许状态（TOFU / 已信任，撤销即拒）；
+//!   1. 从请求头取出可信 DID（必须通过代理的 HMAC 签名校验，裸头一律拒绝）；
+//!   2. 校验该 DID 在对等信任表中处于 `trusted`（TOFU 未确认不可传文件，
+//!      撤销即拒），与 `trust.rs` 的状态机语义一致；
 //!   3. 按 DID 查 peer 记录得到**可信来源地址**（不信任请求体里的地址）；
 //!   4. 幂等：同一 (DID, sender_msg_id) 的重复请求不重复上传；
 //!   5. 每 peer 轻量速率限制（防止枚举 / 洪泛）。
@@ -39,26 +40,24 @@ fn rate_map() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
 pub const RATE_MAX: usize = 30;
 
-/// 从请求头取出经过 mTLS 代理注入的可信 DID。
+/// 从请求头取出经过 mTLS 代理注入并签名的可信 DID。
 ///
 /// 只有 `peer_mode` 的 handler 才应调用；本机 UI 面不会带此头。
-pub fn did_from_headers(headers: &HeaderMap) -> Option<String> {
+/// 无进程内密钥签名的裸 DID 头（keep-alive 后续请求伪造、本机直连
+/// 内部端口伪造）一律拒绝。
+pub fn did_from_headers(headers: &HeaderMap, internal_key: &[u8; 32]) -> Option<String> {
     let raw = headers
         .get(crate::tls_proxy::PEER_DID_HEADER)?
         .to_str()
         .ok()?;
-    let did = raw.trim();
-    if crate::trust::is_valid_peer_id(did) {
-        Some(did.to_string())
-    } else {
-        None
-    }
+    crate::tls_proxy::verify_peer_did_value(internal_key, raw.trim(), crate::heartbeat::now_secs())
 }
 
 /// 授权一个对等面文件请求。返回可信来源地址。
 ///
 /// 校验项：
-/// - DID 存在于对等信任表且未被撤销（`allows_connection()`）；
+/// - DID 存在于对等信任表且为 `trusted`（`allows_file_transfer()`；
+///   TOFU 未经用户确认、revoked 一律拒绝）；
 /// - peer 表中能查到该 DID 对应的地址（这是唯一可信的地址来源）；
 /// - 速率限制未超限；
 /// - (DID, sender_msg_id) 未被受理过（幂等）。
@@ -73,18 +72,23 @@ pub async fn authorize(
         .await
         .map_err(|_| AuthError::Untrusted)?
         .ok_or(AuthError::Untrusted)?;
-    if !identity.trust_state.allows_connection() {
+    if !identity.trust_state.allows_file_transfer() {
         return Err(AuthError::Untrusted);
     }
 
     // 2) 可信来源地址：只从已认证 peer 记录取，绝不使用请求体里的地址。
+    // 记录里的 addr 是 "ip:port" 形式，按 SocketAddr 解析（此前按 IpAddr
+    // 解析恒失败，该路径实际 fail-closed 但速率/幂等从未生效，现一并修复）。
     let addr = peer_addr
         .get_all_peers()
         .iter()
         .find(|p| p.id == did)
         .map(|p| p.addr.clone())
         .ok_or(AuthError::UnknownPeer)?;
-    let ip: IpAddr = addr.parse().map_err(|_| AuthError::UnknownPeer)?;
+    let ip: IpAddr = addr
+        .parse::<std::net::SocketAddr>()
+        .map(|sa| sa.ip())
+        .map_err(|_| AuthError::UnknownPeer)?;
 
     // 3) 速率限制。
     if !allow_rate(did) {
@@ -170,8 +174,9 @@ pub fn reset_for_test() {
 }
 
 /// 仅供信任状态判定的辅助（避免上层依赖 TrustState 枚举细节）。
+/// 文件传输门禁：只有 `Trusted`（用户已确认）才放行。
 pub fn trust_allows(state: TrustState) -> bool {
-    state.allows_connection()
+    state.allows_file_transfer()
 }
 
 #[cfg(test)]
@@ -210,45 +215,100 @@ mod tests {
 
     #[test]
     fn trust_state_gate() {
-        assert!(trust_allows(TrustState::Tofu));
+        // 文件传输只认 Trusted：TOFU（仅观测未确认）与 Revoked 都拒绝。
+        assert!(!trust_allows(TrustState::Tofu));
+        assert!(trust_allows(TrustState::Trusted));
         assert!(!trust_allows(TrustState::Revoked));
     }
 
-    /// 回归：缺失 DID 头、空值、非法格式一律拒绝；只有合法设备 ID 通过。
-    /// 这保证未认证请求无法靠伪造头进入对等面文件端点。
+    #[tokio::test]
+    async fn authorize_requires_trusted_state() {
+        reset_for_test();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("内存库");
+        crate::trust::ensure_schema(&pool).await.expect("建表");
+        let ident = crate::identity::Identity::generate_ephemeral();
+        let did = ident.device_id();
+        crate::trust::observe(&pool, &did, ident.spki_sha256(), None, 1000).await;
+
+        let peers = std::sync::Arc::new(crate::peers::PeerManager::new());
+        peers.add_or_update_with_memory(did.clone(), "n".into(), "127.0.0.1:8891".into(), 0);
+
+        // TOFU 未确认 → 拒绝（此前误用 allows_connection 时此处会放行，
+        // 即任意 LAN 设备发一条心跳即可推送文件）。
+        assert_eq!(
+            authorize(&pool, &did, 424242, &peers).await,
+            Err(AuthError::Untrusted)
+        );
+
+        // 用户确认后 → 放行，且返回 peer 表中的可信来源 IP。
+        crate::trust::mark_trusted(&pool, &did)
+            .await
+            .expect("确认信任");
+        assert_eq!(
+            authorize(&pool, &did, 424242, &peers).await,
+            Ok(IpAddr::from([127, 0, 0, 1]))
+        );
+    }
+
+    /// 回归：缺失头、裸 DID、空值、非法格式、错密钥签名、过期签名一律拒绝；
+    /// 只有代理的合法签名头通过。这保证 keep-alive 后续请求的伪造头、
+    /// 以及本机直连内部端口的裸头都无法进入对等面文件端点。
     #[test]
     fn did_header_gate_rejects_missing_empty_and_malformed() {
         use axum::http::HeaderMap;
 
-        let mut h = HeaderMap::new();
-        assert_eq!(did_from_headers(&h), None); // 头缺失
+        let key = [7u8; 32];
+        let now = crate::heartbeat::now_secs();
+        let valid_did = "A".repeat(crate::identity::DEVICE_ID_LEN);
 
-        let valid = "A".repeat(crate::identity::DEVICE_ID_LEN);
+        let mut h = HeaderMap::new();
+        assert_eq!(did_from_headers(&h, &key), None); // 头缺失
+
+        // 裸 DID（无签名）→ 拒绝。
         h.insert(
             crate::tls_proxy::PEER_DID_HEADER,
-            valid.parse().expect("valid header value"),
+            valid_did.parse().expect("valid header value"),
         );
-        assert_eq!(did_from_headers(&h), Some(valid.clone())); // 合法
+        assert_eq!(did_from_headers(&h, &key), None);
+
+        // 合法签名 → 通过。
+        let signed = crate::tls_proxy::sign_peer_did_value(&key, &valid_did, now, &[1u8; 16]);
+        h.insert(
+            crate::tls_proxy::PEER_DID_HEADER,
+            signed.parse().expect("signed header value"),
+        );
+        assert_eq!(did_from_headers(&h, &key), Some(valid_did.clone())); // 合法
+
+        // 错密钥签名 → 拒绝。
+        let wrong = crate::tls_proxy::sign_peer_did_value(&[9u8; 32], &valid_did, now, &[1u8; 16]);
+        h.insert(
+            crate::tls_proxy::PEER_DID_HEADER,
+            wrong.parse().expect("wrong-key header value"),
+        );
+        assert_eq!(did_from_headers(&h, &key), None);
+
+        // 过期签名 → 拒绝。
+        let stale = crate::tls_proxy::sign_peer_did_value(&key, &valid_did, now - 3600, &[1u8; 16]);
+        h.insert(
+            crate::tls_proxy::PEER_DID_HEADER,
+            stale.parse().expect("stale header value"),
+        );
+        assert_eq!(did_from_headers(&h, &key), None);
 
         let mut empty = HeaderMap::new();
         empty.insert(
             crate::tls_proxy::PEER_DID_HEADER,
             "".parse().expect("empty header value"),
         );
-        assert_eq!(did_from_headers(&empty), None); // 空值
+        assert_eq!(did_from_headers(&empty, &key), None); // 空值
 
         let mut bad = HeaderMap::new();
         bad.insert(
             crate::tls_proxy::PEER_DID_HEADER,
             "spoofed-did-with-dashes".parse().expect("header value"),
         );
-        assert_eq!(did_from_headers(&bad), None); // 非法格式（伪造）
-
-        let mut short = HeaderMap::new();
-        short.insert(
-            crate::tls_proxy::PEER_DID_HEADER,
-            "ABC".parse().expect("header value"),
-        );
-        assert_eq!(did_from_headers(&short), None); // 长度不足
+        assert_eq!(did_from_headers(&bad, &key), None); // 非法格式（伪造）
     }
 }

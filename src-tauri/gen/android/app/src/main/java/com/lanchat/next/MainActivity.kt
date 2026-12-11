@@ -58,8 +58,9 @@ class MainActivity : TauriActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         
-        // 开启 WebView 调试（方便 adb logcat 看到 JS console 输出）
-        android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+        // WebView 调试仅 debug 构建开启；release 强制关闭
+        // （常开会把普通 ADB 通道提升为 WebView 脚本执行能力）。
+        android.webkit.WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         
         // 注册广播接收器
         registerShareReceiver()
@@ -351,11 +352,9 @@ class MainActivity : TauriActivity() {
             if (filePath.startsWith("content://")) {
                 uri = Uri.parse(filePath)
                 mimeType = contentResolver.getType(uri) ?: "*/*"
-                println("[MainActivity] 使用 content URI: $uri")
             } else {
                 val file = File(filePath)
                 if (!file.exists()) {
-                    println("[MainActivity] 文件不存在: $filePath")
                     return
                 }
                 uri = FileProvider.getUriForFile(
@@ -397,8 +396,7 @@ class MainActivity : TauriActivity() {
     @Keep   // <--- 就是这块免死金牌！告诉混淆器绝对不要动这个函数
     fun shareFile(filePath: String) {
         try {
-            println("[MainActivity] 准备分享文件: $filePath")
-            
+
             val uri: Uri
             val mimeType: String
             
@@ -406,12 +404,10 @@ class MainActivity : TauriActivity() {
                 // 已经是 content URI，直接使用
                 uri = Uri.parse(filePath)
                 mimeType = contentResolver.getType(uri) ?: "*/*"
-                println("[MainActivity] 使用 content URI: $uri")
             } else {
                 // 普通文件路径，使用 FileProvider
                 val file = File(filePath)
                 if (!file.exists()) {
-                    println("[MainActivity] 文件不存在: $filePath")
                     return
                 }
                 
@@ -421,16 +417,12 @@ class MainActivity : TauriActivity() {
                     file
                 )
                 mimeType = contentResolver.getType(uri) ?: "*/*"
-                println("[MainActivity] FileProvider URI: $uri")
             }
-            
-            println("[MainActivity] MIME 类型: $mimeType")
             
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             }
 
             // 附加 ClipData，让系统 UI（分享面板缩略图）也能合法访问 URI，消除 SecurityException 日志
@@ -440,7 +432,6 @@ class MainActivity : TauriActivity() {
             // 创建分享选择器并授予权限
             val chooser = Intent.createChooser(intent, "分享文件").apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             }
             
             // 显示分享选择器

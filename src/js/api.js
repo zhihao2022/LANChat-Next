@@ -1,6 +1,13 @@
 // 防御性获取 Tauri 接口
 const getTauri = () => window.__TAURI__;
 
+// CSS 选择器标识转义：对端标识（peer.id / stream_id 等）进入属性选择器前
+// 必须转义，否则含引号/方括号的畸形标识可令 querySelector 抛错或误选元素。
+function cssEscape(value) {
+  const s = String(value ?? "");
+  return window.CSS && CSS.escape ? CSS.escape(s) : s;
+}
+
 async function apiGetMyName() {
   const tauri = getTauri();
 
@@ -51,6 +58,38 @@ async function apiGetMyId() {
       throw new Error("获取 ID 失败: " + e);
     }
   }
+}
+
+// 查询对端信任状态（文件传输门禁）：{state: trusted|tofu|revoked|unknown, short_fingerprint}
+async function apiGetPeerTrust(peerId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("get_peer_trust", { peerId });
+  }
+  const resp = await fetch("/api/peer_trust", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ peer_id: peerId }),
+  });
+  return await resp.json();
+}
+
+// 用户比对指纹后确认信任该设备（tofu/revoked → trusted）
+async function apiConfirmPeer(peerId) {
+  const tauri = getTauri();
+  if (tauri) {
+    return await tauri.core.invoke("confirm_peer_trust", { peerId });
+  }
+  const resp = await fetch("/api/confirm_peer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ peer_id: peerId }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.success === false) {
+    throw new Error(data.error || "确认设备失败");
+  }
+  return data;
 }
 
 // 获取设置
@@ -294,7 +333,7 @@ async function apiGetChatHistory(peerId, limit = 10, offset = 0) {
     // Web 端
     try {
       // 始终传递 limit 和 offset 参数
-      const url = `/api/chat_history/${peerId}?limit=${limit}&offset=${offset}`;
+      const url = `/api/chat_history/${encodeURIComponent(peerId)}?limit=${limit}&offset=${offset}`;
 
       const resp = await fetch(url);
 
@@ -412,7 +451,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
             const speed = event.payload.speed_mb_s;
             const senderMsgId = event.payload.sender_msg_id;
             if (!senderMsgId) return;
-            const msgEl = document.querySelector(`[data-sender-msg-id="${senderMsgId}"]`);
+            const msgEl = document.querySelector(`[data-sender-msg-id="${cssEscape(senderMsgId)}"]`);
             const statusDiv = msgEl?.querySelector(".file-uploading");
             if (statusDiv) {
               statusDiv.textContent = Math.round(speed) + " MB/s";
@@ -494,6 +533,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           peer_addr: peerAddr,
+          peer_id: peerId,
           file_name: fileName,
           file_size: fileSize,
           sender_msg_id: msgId,
@@ -606,7 +646,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
 
           // 更新 UI 中的速度显示
           const msgId = createData.msg_id;
-          const msgEl = document.querySelector(`[data-sender-msg-id="${msgId}"]`);
+          const msgEl = document.querySelector(`[data-sender-msg-id="${cssEscape(msgId)}"]`);
           const statusDiv = msgEl?.querySelector(".file-uploading");
           if (statusDiv) {
             statusDiv.textContent = Math.round(speed) + " MB/s";
@@ -675,7 +715,7 @@ async function apiGetThemeCss(themeName) {
     return await tauri.core.invoke("get_theme_css", { themeName });
   } else {
     // Web 端
-    const response = await fetch(`/api/get_theme_css/${themeName}`);
+    const response = await fetch(`/api/get_theme_css/${encodeURIComponent(themeName)}`);
     if (!response.ok) {
       throw new Error("获取主题CSS失败");
     }

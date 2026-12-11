@@ -157,6 +157,14 @@ pub async fn verify_ws_auth(
     if !trust::is_valid_peer_id(device_id) {
         return Err(AuthError::BadDeviceId);
     }
+    // nonce 必须解码为发送端生成的 16 字节随机数：拒绝空/超短（易碰撞）
+    // 与超大（放大重放缓存内存的填充）nonce 字符串。
+    let nonce_bytes = data_encoding::BASE64URL_NOPAD
+        .decode(nonce.as_bytes())
+        .map_err(|_| AuthError::InvalidFrame("nonce"))?;
+    if nonce_bytes.len() != NONCE_BYTES {
+        return Err(AuthError::InvalidFrame("nonce"));
+    }
     let public_key = data_encoding::BASE64URL_NOPAD
         .decode(pub_b64.as_bytes())
         .map_err(|_| AuthError::BadPublicKey)?;
@@ -183,7 +191,9 @@ pub async fn verify_ws_auth(
         return Err(AuthError::BadSignature);
     }
 
-    if !nonces.check_and_insert(nonce, now) {
+    // 按 (发送者, nonce) 分键，与心跳重放缓存同一策略（见 heartbeat.rs）。
+    let nonce_key = format!("{device_id}:{nonce}");
+    if !nonces.check_and_insert(&nonce_key, now) {
         return Err(AuthError::Replay);
     }
 

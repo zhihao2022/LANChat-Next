@@ -9,10 +9,8 @@
     "core:default",
     "core:event:default",
     "core:path:default",
-    "fs:default",
     "fs:allow-write-file",
     "fs:allow-remove",
-    "fs:allow-stat",
     "dialog:default",
     "allow-show-notification",
     "allow-clear-notification",
@@ -25,6 +23,8 @@
     "allow-get-my-id",
     "allow-update-my-name",
     "allow-get-peers",
+    "allow-get-peer-trust",
+    "allow-confirm-peer-trust",
     "allow-send-message",
     "allow-get-chat-history",
     "allow-get-chat-history-with-offset",
@@ -35,10 +35,8 @@
     "allow-get-theme-css",
     "allow-save-current-theme",
     "allow-get-current-theme",
-    "allow-accept-file",
     "allow-get-default-download-path",
     "allow-request-storage-permission",
-    "allow-save-file-message",
     "allow-open-file-location",
     "allow-read-clipboard-files",
     "allow-delete-messages",
@@ -54,10 +52,7 @@
     {
       "identifier": "fs:scope",
       "allow": [
-        { "path": "$TEMP/**" },
-        { "path": "$DOWNLOAD/**" },
-        { "path": "$APPDATA/**" },
-        { "path": "$APPLOCALDATA/**" }
+        { "path": "$TEMP/**" }
       ]
     }
   ]

@@ -70,7 +70,7 @@ async function renderPage() {
       if (!notification) return;
       const from_id = notification.extra?.from_id;
       if (!from_id) return;
-      const userLi = document.querySelector(`#user-list li[data-id="${from_id}"]`);
+      const userLi = document.querySelector(`#user-list li[data-id="${cssEscape(from_id)}"]`);
       if (userLi) {
         userLi.click();
       }
@@ -81,7 +81,7 @@ async function renderPage() {
   window.addEventListener("notification-tapped", (e) => {
     const from_id = e.detail?.fromId;
     if (!from_id) return;
-    const userLi = document.querySelector(`#user-list li[data-id="${from_id}"]`);
+    const userLi = document.querySelector(`#user-list li[data-id="${cssEscape(from_id)}"]`);
     if (userLi) userLi.click();
   });
 
@@ -99,7 +99,7 @@ async function renderPage() {
 
       // 优先跳转到 pendingFromId 对应的用户
       if (pendingFromId) {
-        const userLi = document.querySelector(`#user-list li[data-id="${pendingFromId}"]`);
+        const userLi = document.querySelector(`#user-list li[data-id="${cssEscape(pendingFromId)}"]`);
         if (userLi) { userLi.click(); return; }
       }
 
@@ -256,6 +256,26 @@ function showShareDialog(sharedFiles) {
     `;
 
   document.body.appendChild(dialog);
+
+  // 展示待发送文件名（文本渲染）：让用户确认到底在转发什么，
+  // 而非只显示文件总数（防被诱导转发无关/恶意文件）。
+  const namesUl = document.createElement("ul");
+  namesUl.className = "share-file-names";
+  sharedFiles.slice(0, 10).forEach((f) => {
+    const li = document.createElement("li");
+    li.textContent = f.fileName || "未命名文件";
+    namesUl.appendChild(li);
+  });
+  if (sharedFiles.length > 10) {
+    const li = document.createElement("li");
+    li.textContent = `等共 ${sharedFiles.length} 个文件`;
+    namesUl.appendChild(li);
+  }
+  const dialogContent = dialog.querySelector(".share-dialog-content");
+  const userListEl = dialog.querySelector("#share-user-list");
+  if (dialogContent && userListEl) {
+    dialogContent.insertBefore(namesUl, userListEl);
+  }
 
   // 绑定专门的取消事件
   const cancelBtn = document.getElementById("share-cancel-btn");
@@ -416,7 +436,7 @@ async function startMessagePolling() {
 
       const statusChangedMessages = latestMessages.filter((msg) => {
         if (msg.timestamp > (window.lastMessageTimestamp || 0)) return false;
-        const domEl = document.querySelector(`[data-msg-id="${msg.id}"]`);
+        const domEl = document.querySelector(`[data-msg-id="${cssEscape(msg.id)}"]`);
         return domEl && domEl.dataset.status !== msg.status;
       });
 
@@ -563,9 +583,9 @@ async function handleStartUpload(data) {
   console.log("[JS-App] 开始上传:", upload.fileName, "->", data.receiver_addr);
   // 先更新 UI 为上传中状态
   const chatMessages = document.getElementById("chat-messages");
-  let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${data.sender_msg_id}"]`);
+  let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(data.sender_msg_id)}"]`);
   if (!msgEl) {
-    msgEl = chatMessages?.querySelector(`[data-msg-id="${data.sender_msg_id}"]`);
+    msgEl = chatMessages?.querySelector(`[data-msg-id="${cssEscape(data.sender_msg_id)}"]`);
   }
   if (msgEl) {
     const statusDiv = msgEl.querySelector(".file-pending");
@@ -622,7 +642,7 @@ async function handleStartUpload(data) {
           }).catch(e => console.warn("[JS-App] 标记秒传完成失败:", e));
           // 清除 UI 上传中状态
           const chatMessages = document.getElementById("chat-messages");
-          const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${data.sender_msg_id}"]`);
+          const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(data.sender_msg_id)}"]`);
           if (msgEl) {
             const statusDiv = msgEl.querySelector(".file-uploading");
             if (statusDiv) {
@@ -646,7 +666,7 @@ async function handleStartUpload(data) {
         console.log("[JS-App] 手动上传: ", Math.round(offset / 1024 / 1024), "MB, 速度:", Math.round(speed), "MB/s");
         const msgId = data.sender_msg_id;
         const chatMessages = document.getElementById("chat-messages");
-        const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${msgId}"]`);
+        const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(msgId)}"]`);
         const statusDiv = msgEl?.querySelector(".file-uploading");
         if (statusDiv) {
           statusDiv.textContent = Math.round(speed) + " MB/s";
@@ -667,9 +687,9 @@ async function handleStartUpload(data) {
     } catch (_) {}
     // 更新 UI 状态（发送端自己的消息用 data-msg-id，对方的消息用 data-sender-msg-id）
     const chatMessages = document.getElementById("chat-messages");
-    let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${data.sender_msg_id}"]`);
+    let msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(data.sender_msg_id)}"]`);
     if (!msgEl) {
-      msgEl = chatMessages?.querySelector(`[data-msg-id="${data.sender_msg_id}"]`);
+      msgEl = chatMessages?.querySelector(`[data-msg-id="${cssEscape(data.sender_msg_id)}"]`);
     }
     if (msgEl) {
       const statusDiv = msgEl.querySelector(".file-uploading, .file-pending");

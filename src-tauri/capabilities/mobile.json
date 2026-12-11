@@ -8,16 +8,9 @@
     "core:default",
     "core:event:default",
     "core:path:default",
-    "fs:default",
-    "fs:allow-read-file",
-    "fs:allow-read",
-    "fs:allow-exists",
-    "fs:allow-stat",
-    "fs:allow-open",
     "fs:allow-write-file",
     "fs:allow-remove",
     "dialog:default",
-    "log:default",
     "notification:default",
     "allow-request-permission-on-android",
     "allow-show-notification",
@@ -31,6 +24,8 @@
     "allow-get-my-id",
     "allow-update-my-name",
     "allow-get-peers",
+    "allow-get-peer-trust",
+    "allow-confirm-peer-trust",
     "allow-send-message",
     "allow-get-chat-history",
     "allow-get-chat-history-with-offset",
@@ -41,10 +36,8 @@
     "allow-get-theme-css",
     "allow-save-current-theme",
     "allow-get-current-theme",
-    "allow-accept-file",
     "allow-get-default-download-path",
     "allow-request-storage-permission",
-    "allow-save-file-message",
     "allow-open-file-location",
     "allow-set-android-shared-files",
     "allow-get-android-shared-files",
@@ -66,7 +59,7 @@
   ],
   "scope": {
     "allow": [
-      { "path": "**" }
+      { "path": "$TEMP/**" }
     ]
   }
 }

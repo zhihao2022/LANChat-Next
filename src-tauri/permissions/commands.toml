@@ -24,6 +24,16 @@ description = "Allows sending text messages"
 commands.allow = ["send_message"]
 
 [[permission]]
+identifier = "allow-get-peer-trust"
+description = "Allows querying a peer trust state and fingerprint"
+commands.allow = ["get_peer_trust"]
+
+[[permission]]
+identifier = "allow-confirm-peer-trust"
+description = "Allows confirming trust for a peer after fingerprint check"
+commands.allow = ["confirm_peer_trust"]
+
+[[permission]]
 identifier = "allow-get-chat-history"
 description = "Allows getting chat history"
 commands.allow = ["get_chat_history"]
@@ -70,11 +80,6 @@ commands.allow = ["get_current_theme"]
 
 
 [[permission]]
-identifier = "allow-accept-file"
-description = "Allows accepting received files"
-commands.allow = ["accept_file"]
-
-[[permission]]
 identifier = "allow-get-default-download-path"
 description = "Allows getting the default download path"
 commands.allow = ["get_default_download_path"]
@@ -83,11 +88,6 @@ commands.allow = ["get_default_download_path"]
 identifier = "allow-request-storage-permission"
 description = "Allows requesting storage permission on Android"
 commands.allow = ["request_storage_permission"]
-
-[[permission]]
-identifier = "allow-save-file-message"
-description = "Allows saving file message to database"
-commands.allow = ["save_file_message"]
 
 [[permission]]
 identifier = "allow-open-file-location"

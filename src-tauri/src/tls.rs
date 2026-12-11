@@ -38,6 +38,17 @@ fn pin_table() -> &'static Arc<RwLock<HashMap<String, String>>> {
 /// 记录一个地址对应的可信设备指纹（来自已验签的 UDP 心跳）。
 pub fn set_pin(addr: &str, device_id: &str) {
     if let Ok(mut table) = pin_table().write() {
+        if let Some(old) = table.get(addr) {
+            if old != device_id {
+                // 地址映射变更：可能是对端重装/换机，也可能是心跳源伪造。
+                // 心跳本身是签名过的，覆盖是必要的（DHCP 地址复用场景）；
+                // 记录告警便于事后审计，pin 本身以最新已验签心跳为准。
+                eprintln!(
+                    "[TLS] 警告：地址 {} 的 pin 由 {} 变更为 {}",
+                    addr, old, device_id
+                );
+            }
+        }
         table.insert(addr.to_string(), device_id.to_string());
     }
 }
@@ -78,6 +89,17 @@ fn parse_leaf(cert: &CertificateDer<'_>) -> Result<(Vec<u8>, String), RustlsErro
 
     let spki = parsed.tbs_certificate.subject_pki.raw.to_vec();
 
+    // KeyUsage 扩展若存在，必须包含 digitalSignature（握手签名用途）。
+    for ext in parsed.tbs_certificate.extensions() {
+        if let x509_parser::prelude::ParsedExtension::KeyUsage(ku) = ext.parsed_extension() {
+            if !ku.digital_signature() {
+                return Err(RustlsError::InvalidCertificate(
+                    CertificateError::BadEncoding,
+                ));
+            }
+        }
+    }
+
     // SAN 必须带有 lanchat:// 前缀，拒绝任意其他证书（如误连到公网服务）。
     let mut san_uri = None;
     for ext in parsed.tbs_certificate.extensions() {
@@ -98,6 +120,18 @@ fn parse_leaf(cert: &CertificateDer<'_>) -> Result<(Vec<u8>, String), RustlsErro
         san_uri.ok_or_else(|| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
 
     Ok((spki, san))
+}
+
+/// 校验证书在 `now` 时刻处于有效期内（notBefore ≤ now ≤ notAfter）。
+fn check_cert_validity(cert: &CertificateDer<'_>, now: UnixTime) -> Result<(), RustlsError> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
+        .map_err(|_| RustlsError::InvalidCertificate(CertificateError::BadEncoding))?;
+    let validity = parsed.validity();
+    let now_s = now.as_secs() as i64;
+    if now_s < validity.not_before.timestamp() || now_s > validity.not_after.timestamp() {
+        return Err(RustlsError::InvalidCertificate(CertificateError::Expired));
+    }
+    Ok(())
 }
 
 /// 从证书 DER 计算 `device_id`（= BASE32_NOPAD(SHA256(SPKI DER))）。
@@ -161,7 +195,7 @@ impl ServerCertVerifier for PeerServerVerifier {
         intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         // 自签叶子证书，不接受任何中间证书链。
         if !intermediates.is_empty() {
@@ -169,17 +203,25 @@ impl ServerCertVerifier for PeerServerVerifier {
                 CertificateError::BadEncoding,
             ));
         }
+        check_cert_validity(end_entity, now)?;
         let (spki, _) = parse_leaf(end_entity)?;
         let hash = Sha256::digest(&spki);
         let did = data_encoding::BASE32_NOPAD.encode(&hash);
 
-        if let Some(expected) = &self.expected_device_id {
-            // device_id 是公开指纹，不需要常量时间比较。
-            if did != *expected {
-                return Err(RustlsError::InvalidCertificate(
-                    CertificateError::BadSignature,
-                ));
-            }
+        // fail-closed：没有 pin 时一律拒绝。放行任意 lanchat:// 证书等于
+        // 允许 LAN 攻击者用自生成证书冒充对端（pin 表仅在内存，重启后
+        // 首个心跳前、地址查找未命中时都为 None）。合法 pin 在启动时由
+        // peers::load_from_db 从持久化地址种子化，并由已验签心跳持续更新。
+        let Some(expected) = &self.expected_device_id else {
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::UnknownIssuer,
+            ));
+        };
+        // device_id 是公开指纹，不需要常量时间比较。
+        if did != *expected {
+            return Err(RustlsError::InvalidCertificate(
+                CertificateError::BadSignature,
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -229,15 +271,17 @@ impl ClientCertVerifier for PeerClientVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ClientCertVerified, RustlsError> {
         if !intermediates.is_empty() {
             return Err(RustlsError::InvalidCertificate(
                 CertificateError::BadEncoding,
             ));
         }
-        // 只校验结构（LANChat 证书 + Ed25519），不做 pin：
-        // pin 与信任决策由上层 WS 认证帧（TOFU 表）处理。
+        // 校验结构（LANChat 证书 + Ed25519）与有效期，不做 pin：
+        // pin 与信任决策由上层 WS 认证帧（TOFU 表）处理。有效期检查保证
+        // 被盗的旧密钥证书过期后不能永久继续使用。
+        check_cert_validity(end_entity, now)?;
         parse_leaf(end_entity)?;
         Ok(ClientCertVerified::assertion())
     }
@@ -341,6 +385,14 @@ pub async fn wss_connect(
         .await
         .map_err(|e| format!("与 {peer_addr} 的 mTLS 握手失败: {e}"))?;
 
+    // 协商结果必须确认为 lanchat/2，拒绝协议降级/误连其他 TLS 服务。
+    let negotiated = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+    if negotiated.as_deref() != Some(ALPN) {
+        return Err(format!(
+            "与 {peer_addr} 协商的 ALPN 不是 lanchat/2，拒绝连接"
+        ));
+    }
+
     let url = format!("wss://{peer_addr}/ws");
     let (ws, _) = tokio_tungstenite::client_async(url, tls)
         .await
@@ -443,6 +495,45 @@ mod tests {
         let name = ServerName::try_from("lanchat.local").unwrap();
         assert!(verifier
             .verify_server_cert(&cert, &intermediates, &name, &[], UnixTime::now())
+            .is_err());
+    }
+
+    #[test]
+    fn server_verifier_rejects_when_pin_missing() {
+        // 回归（fail-closed）：pin 表未命中（重启后首个心跳前等）时，
+        // 任何证书都不得被接受，包括结构合法的 LANChat 自签证书。
+        let id = Identity::generate_ephemeral();
+        let verifier = PeerServerVerifier {
+            expected_device_id: None,
+        };
+        let cert = CertificateDer::from(id.cert_der().to_vec());
+        let name = ServerName::try_from("lanchat.local").unwrap();
+        assert!(verifier
+            .verify_server_cert(&cert, &[], &name, &[], UnixTime::now())
+            .is_err());
+    }
+
+    #[test]
+    fn server_verifier_rejects_expired_cert() {
+        // 过期证书即使 pin 匹配也必须拒绝（被盗旧密钥不能永久使用）。
+        use rcgen::{date_time_ymd, IsCa, KeyPair, KeyUsagePurpose, SanType};
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2021, 1, 1);
+        let uri = rcgen::string::Ia5String::try_from("lanchat://device").unwrap();
+        params.subject_alt_names.push(SanType::URI(uri));
+        let cert = params.self_signed(&key).unwrap();
+        let der = CertificateDer::from(cert.der().to_vec());
+        let did = cert_device_id(cert.der()).expect("应能从证书导出 device_id");
+        let verifier = PeerServerVerifier {
+            expected_device_id: Some(did),
+        };
+        let name = ServerName::try_from("lanchat.local").unwrap();
+        assert!(verifier
+            .verify_server_cert(&der, &[], &name, &[], UnixTime::now())
             .is_err());
     }
 

@@ -216,6 +216,12 @@ pub async fn observe(
     if spki_sha256.len() != 32 {
         return ObserveOutcome::Failed("SPKI 指纹长度必须为 32 字节".into());
     }
+    // 双列绑定：peer_id 必须等于指纹的 base32 编码。不匹配即拒绝，
+    // 使任何调用方漏验时也无法用错误指纹污染他人 peer_id 行。
+    let derived = data_encoding::BASE32_NOPAD.encode(spki_sha256);
+    if derived != peer_id {
+        return ObserveOutcome::Failed("device_id 与 SPKI 指纹不匹配".into());
+    }
 
     if let Err(e) = ensure_schema(pool).await {
         return ObserveOutcome::Failed(e);
@@ -243,7 +249,40 @@ pub async fn observe(
 
             match res {
                 Ok(_) => ObserveOutcome::FirstSeen,
-                Err(e) => ObserveOutcome::Failed(format!("写入 peer_identity 失败: {e}")),
+                Err(e) => {
+                    // 并发首见竞态（心跳与 WS 认证同时插入）：另一路已落库。
+                    // 重读并按既有记录比对，而不是笼统 Failed 让上层放行。
+                    match get(pool, peer_id).await {
+                        Ok(Some(rec2)) if rec2.spki_sha256 == spki_sha256 => {
+                            let _ = sqlx::query(
+                                "UPDATE peer_identity SET last_seen = ? WHERE peer_id = ?",
+                            )
+                            .bind(now)
+                            .bind(peer_id)
+                            .execute(pool)
+                            .await;
+                            if rec2.trust_state == TrustState::Revoked {
+                                ObserveOutcome::StillRevoked
+                            } else {
+                                ObserveOutcome::Known
+                            }
+                        }
+                        Ok(Some(rec2)) => {
+                            let previous = hex(&rec2.spki_sha256);
+                            let _ = sqlx::query(
+                                "UPDATE peer_identity SET trust_state = 'revoked', \
+                                 revoked_reason = ?, last_seen = ? WHERE peer_id = ?",
+                            )
+                            .bind("同 device_id 出现不同公钥")
+                            .bind(now)
+                            .bind(peer_id)
+                            .execute(pool)
+                            .await;
+                            ObserveOutcome::KeyChanged { previous }
+                        }
+                        _ => ObserveOutcome::Failed(format!("写入 peer_identity 失败: {e}")),
+                    }
+                }
             }
         }
         Some(rec) => {
@@ -355,6 +394,18 @@ pub async fn list(pool: &Pool<Sqlite>) -> Result<Vec<PeerIdentity>, String> {
         .collect())
 }
 
+/// 设备指纹分组展示形式（每 4 字符一组，完整 52 字符），供用户在两台
+/// 设备间比对确认（与 identity::display_id 同格式，供无 Identity 的
+/// 场景复用）。
+pub fn display_fingerprint(peer_id: &str) -> String {
+    let chars: Vec<char> = peer_id.chars().collect();
+    chars
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 /// 小写 hex 编码，仅用于日志与 UI 展示指纹（不含密钥材料）。
 pub fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -422,30 +473,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_id_different_key_revokes() {
-        // 本设计的核心不变量。
+    async fn mismatched_id_fingerprint_rejected_before_write() {
+        // observe 内双列绑定：peer_id 必须等于指纹的 base32 编码。
+        // 攻击者把 b 的公钥挂在 a 的 id 下（指纹与 id 不匹配）在写入前
+        // 即被拒绝，既移除了「用错误指纹污染他人行」的面，也使原记录
+        // 不被改写/撤销（KeyChanged 分支保留为不可达防御层，由心跳与
+        // WS 认证层的同样绑定保证）。
         let pool = mem_pool().await;
         let a = Identity::load_or_create(&temp_dir("swap-a")).unwrap();
         let b = Identity::load_or_create(&temp_dir("swap-b")).unwrap();
         let peer_id = a.device_id();
 
         observe(&pool, &peer_id, a.spki_sha256(), None, 1000).await;
-        // 攻击者用同一 id 但另一把公钥出现（把 b 的公钥挂在 a 的 id 下）
         let outcome = observe(&pool, &peer_id, b.spki_sha256(), None, 2000).await;
-
-        match outcome {
-            ObserveOutcome::KeyChanged { previous } => {
-                assert_eq!(previous, hex(a.spki_sha256()));
-            }
-            other => panic!("必须判定为换钥，实际: {other:?}"),
-        }
+        assert!(
+            matches!(outcome, ObserveOutcome::Failed(_)),
+            "错配对必须被拒绝，实际: {outcome:?}"
+        );
 
         let rec = get(&pool, &peer_id).await.unwrap().unwrap();
-        assert_eq!(rec.trust_state, TrustState::Revoked);
-        assert!(rec.revoked_reason.is_some());
-        assert!(!rec.trust_state.allows_connection(), "revoked 必须拒绝连接");
-        assert!(!rec.trust_state.allows_file_transfer());
-        // 指纹不应被改写：保留「最初认定的那个」用于取证与人工比对
+        assert_eq!(rec.trust_state, TrustState::Tofu, "错配不得污染原记录");
         assert_eq!(rec.spki_sha256, a.spki_sha256().to_vec());
     }
 
@@ -453,13 +500,14 @@ mod tests {
     async fn revoked_stays_revoked_even_with_matching_key() {
         let pool = mem_pool().await;
         let a = Identity::load_or_create(&temp_dir("revoke-a")).unwrap();
-        let b = Identity::load_or_create(&temp_dir("revoke-b")).unwrap();
         let peer_id = a.device_id();
 
         observe(&pool, &peer_id, a.spki_sha256(), None, 1000).await;
-        observe(&pool, &peer_id, b.spki_sha256(), None, 2000).await; // → revoked
+        mark_revoked(&pool, &peer_id, "同 device_id 出现不同公钥")
+            .await
+            .unwrap();
 
-        // 换回原公钥也不能自动恢复
+        // 原公钥回来也不能自动恢复（须用户在前端重新确认）。
         let outcome = observe(&pool, &peer_id, a.spki_sha256(), None, 3000).await;
         assert_eq!(outcome, ObserveOutcome::StillRevoked);
 

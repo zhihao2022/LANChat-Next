@@ -113,7 +113,9 @@ class ShareActivity : Activity() {
                 if (type != null) {
                     val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                     if (uris != null && uris.isNotEmpty()) {
-                        val fileInfos = uris.mapNotNull { getFileInfo(it, type) }
+                        // 数量上限：防恶意分享源用海量 URI 耗尽 FD/内存。
+                        val capped = if (uris.size > 20) uris.take(20) else uris
+                        val fileInfos = capped.mapNotNull { getFileInfo(it, type) }
                         if (fileInfos.isNotEmpty()) {
                             sharedFiles = fileInfos
                             return true
@@ -188,7 +190,6 @@ class ShareActivity : Activity() {
                 -1
             }
             
-            println("[ShareActivity] 文件: $fileName, 大小: $fileSize, URI: $uri, FD: $fd")
             ShareFileInfo(uri.toString(), fileName, fileSize, mimeType, fd)
         } catch (e: Exception) {
             println("[ShareActivity] 获取文件信息失败: ${e.message}")

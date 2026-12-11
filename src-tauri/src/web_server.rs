@@ -69,6 +69,10 @@ pub struct AppState {
     pub lan_web_enabled: bool,
     /// S5：WS 认证帧的重放缓存。
     pub ws_nonces: Arc<ReplayCache>,
+    /// 进程内随机密钥：mTLS 代理与对等面之间以此签名 DID 头。
+    /// 只接受签名头（裸头拒绝），使 keep-alive 伪造与直连内部端口
+    /// 伪造都无法进入对等面。每次启动重新生成，不落盘。
+    pub internal_did_key: [u8; 32],
     /// 设备身份（供 WS 首包签名）。
     pub identity: Arc<Identity>,
     /// S6：true 表示此 AppState 服务于经 mTLS 的对等端口，
@@ -87,7 +91,7 @@ pub async fn start_server(
     #[cfg(feature = "desktop")] app_handle: Option<tauri::AppHandle>,
 ) {
     let media_token = uuid::Uuid::new_v4().to_string();
-    println!("[Web Server] 媒体访问 Token: {}", media_token);
+    // 安全：媒体 token 不打印到任何日志（stdout/logcat 可被本地进程读取）。
 
     // 将 token 存入全局，供 Tauri command 读取（仅 Android）
     #[cfg(target_os = "android")]
@@ -118,6 +122,14 @@ pub async fn start_server(
         println!("[S8] 启动清理完成：删除 {} 个 *.downloading 残留", stale);
     }
 
+    // 进程内 DID 签名密钥：每次启动随机生成，不落盘、不出进程。
+    let internal_did_key: [u8; 32] = {
+        use rand::RngCore;
+        let mut k = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut k);
+        k
+    };
+
     let state = Arc::new(AppState {
         pool,
         peer_manager,
@@ -126,6 +138,7 @@ pub async fn start_server(
         session_token,
         lan_web_enabled,
         ws_nonces: Arc::new(ReplayCache::new()),
+        internal_did_key,
         identity: identity.clone(),
         peer_mode: false,
         #[cfg(feature = "desktop")]
@@ -171,6 +184,8 @@ pub async fn start_server(
         .route("/api/get_current_theme", get(get_current_theme_http))
         .route("/api/offer_file", post(offer_file_http))
         .route("/api/request_file", post(request_file_http))
+        .route("/api/peer_trust", post(peer_trust_http))
+        .route("/api/confirm_peer", post(confirm_peer_http))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             ui_auth_middleware,
@@ -203,7 +218,9 @@ pub async fn start_server(
     });
     let peer_app = Router::new()
         .merge(peer_router)
-        .layer(axum::extract::DefaultBodyLimit::disable())
+        // 对等面请求体上限：单个上传分块 50MiB + multipart 开销，取 64MiB。
+        // 此前完全禁用限制，任意 mTLS 连接可发数 GB body 耗尽内存。
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(peer_state)
         .into_make_service_with_connect_info::<SocketAddr>();
 
@@ -243,7 +260,7 @@ pub async fn start_server(
     let peer_service = axum::serve(peer_listener, peer_app);
     let tls_bind = format!("0.0.0.0:{}", tls_port);
     let tls_upstream = format!("127.0.0.1:{}", internal_port);
-    let proxy = crate::tls_proxy::run(&tls_bind, &tls_upstream, acceptor);
+    let proxy = crate::tls_proxy::run(&tls_bind, &tls_upstream, acceptor, state.internal_did_key);
 
     let (ui_res, peer_res, proxy_res) = tokio::join!(ui_service, peer_service, proxy);
     if let Err(e) = ui_res {
@@ -254,6 +271,72 @@ pub async fn start_server(
     }
     if let Err(e) = proxy_res {
         eprintln!("[Web Server] mTLS 代理异常退出: {}", e);
+    }
+}
+
+/// UI 面 Host 白名单（防 DNS 重绑定）：回环部署时 Host 必须是本机名/回环
+/// 地址（含 Tauri WebView 的 tauri.localhost）。显式开启 LAN Web 时放行
+/// 任意 Host，远程访问另由口令登录门禁把关。
+fn host_name_allowed(host: &str, lan_web_enabled: bool) -> bool {
+    if lan_web_enabled {
+        return true;
+    }
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(
+        name,
+        "127.0.0.1" | "127.0.0.2" | "localhost" | "::1" | "tauri.localhost"
+    )
+}
+
+fn request_host_allowed(headers: &HeaderMap, lan_web_enabled: bool) -> bool {
+    match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        Some(h) => host_name_allowed(h, lan_web_enabled),
+        None => false,
+    }
+}
+
+/// 登录失败限速（防远程口令在线猜测）：同一 IP 60 秒内失败 ≥10 次拒绝。
+static LOGIN_FAILURES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+fn login_failures_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, std::time::Instant)>>
+{
+    LOGIN_FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn login_rate_limited(ip: std::net::IpAddr) -> bool {
+    let Ok(map) = login_failures_map().lock() else {
+        return false;
+    };
+    let now = std::time::Instant::now();
+    match map.get(&ip) {
+        Some((count, since)) if now.duration_since(*since) < std::time::Duration::from_secs(60) => {
+            *count >= 10
+        }
+        _ => false,
+    }
+}
+
+fn record_login_failure(ip: std::net::IpAddr) {
+    if let Ok(mut map) = login_failures_map().lock() {
+        let now = std::time::Instant::now();
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= std::time::Duration::from_secs(60) {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+    }
+}
+
+fn clear_login_failures(ip: std::net::IpAddr) {
+    if let Ok(mut map) = login_failures_map().lock() {
+        map.remove(&ip);
     }
 }
 
@@ -302,7 +385,7 @@ async fn ui_auth_middleware(
         state.lan_web_enabled,
         token,
         &state.session_token,
-    );
+    ) && request_host_allowed(&headers, state.lan_web_enabled);
 
     if !authorized {
         return (
@@ -333,11 +416,19 @@ fn is_password_authorized(
 async fn login_http(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(payload): Json<serde_json::Value>,
 ) -> Response {
     // 本机回环不需要登录；远程必须已显式开启且口令匹配。
     if !addr.ip().is_loopback() && !state.lan_web_enabled {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !request_host_allowed(&headers, state.lan_web_enabled) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // 远程登录限速：失败过多直接 429，不再校验口令（防在线猜测）。
+    if !addr.ip().is_loopback() && login_rate_limited(addr.ip()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let expected = std::env::var("LANCHAT_WEB_PASSWORD").unwrap_or_default();
     let supplied = payload
@@ -346,11 +437,13 @@ async fn login_http(
         .unwrap_or("");
     if is_password_authorized(addr.ip(), &expected, supplied) {
         // 本机回环直接放行；远程须显式开启 LAN 访问且口令匹配。
+        clear_login_failures(addr.ip());
     } else if expected.is_empty() {
         // 未配置口令：远程无法登录（本机回环已在上一步放行）。
         return StatusCode::FORBIDDEN.into_response();
     } else {
         // 配置了口令但口令不匹配（仅远程可达此分支）。
+        record_login_failure(addr.ip());
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut resp = StatusCode::OK.into_response();
@@ -525,7 +618,14 @@ async fn add_custom_peer_http(
     Json(payload): Json<CustomPeerRequest>,
 ) -> impl IntoResponse {
     println!("[Web Server] 添加自定义 IP: {}", payload.peer);
-    if let Err(e) = crate::db::add_custom_peer(&state.pool, &payload.peer).await {
+    // 后端独立校验地址格式（前端校验可被绕过）；非法地址不入库、不发送心跳。
+    let peer = match crate::utils::validate_custom_peer_addr(&payload.peer) {
+        Ok(p) => p,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response();
+        }
+    };
+    if let Err(e) = crate::db::add_custom_peer(&state.pool, &peer).await {
         return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response();
     }
     Json(serde_json::json!({ "success": true })).into_response()
@@ -542,16 +642,121 @@ async fn remove_custom_peer_http(
     Json(serde_json::json!({ "success": true })).into_response()
 }
 
+// ── 对端信任确认（UI 面，文件传输门禁的前置）──
+#[derive(Deserialize)]
+struct PeerTrustRequest {
+    peer_id: String,
+}
+
+/// 设备指纹分组展示形式（每 4 字符一组），供用户在两台设备间比对确认。
+fn short_fingerprint(did: &str) -> String {
+    crate::trust::display_fingerprint(did)
+}
+
+/// 查询某对端的信任状态与指纹（前端确认弹窗用）。
+async fn peer_trust_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PeerTrustRequest>,
+) -> impl IntoResponse {
+    match crate::trust::get(&state.pool, &payload.peer_id).await {
+        Ok(Some(rec)) => Json(serde_json::json!({
+            "success": true,
+            "state": rec.trust_state.as_str(),
+            "device_id": rec.peer_id,
+            "short_fingerprint": short_fingerprint(&rec.peer_id),
+            "display_name": rec.display_name,
+        }))
+        .into_response(),
+        Ok(None) => Json(serde_json::json!({
+            "success": false,
+            "state": "unknown",
+            "error": "未找到该设备的身份记录"
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: e }),
+        )
+            .into_response(),
+    }
+}
+
+/// 用户在前端比对指纹后确认信任（tofu/revoked → trusted）。
+async fn confirm_peer_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PeerTrustRequest>,
+) -> impl IntoResponse {
+    if !crate::trust::is_valid_peer_id(&payload.peer_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "device_id 格式非法".to_string(),
+            }),
+        )
+            .into_response();
+    }
+    match crate::trust::mark_trusted(&state.pool, &payload.peer_id).await {
+        Ok(()) => Json(serde_json::json!({"success": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+/// 文件传输信任门禁（UI 面发起 offer/request 时用）：只有 Trusted 放行。
+async fn peer_is_trusted_for_file(pool: &Pool<Sqlite>, peer_id: &str) -> bool {
+    matches!(
+        crate::trust::get(pool, peer_id).await,
+        Ok(Some(rec)) if rec.trust_state.allows_file_transfer()
+    )
+}
+
+/// 解析对等目标地址：优先按 peer_id 从后端 peer 表取唯一可信地址；
+/// 无 peer_id 时要求前端给的地址必须与某已知 peer 的地址完全一致。
+/// 返回 (地址, 对端 device_id)。
+fn resolve_peer_target(
+    state: &AppState,
+    peer_id: Option<&str>,
+    supplied_addr: &str,
+) -> Option<(String, String)> {
+    let peers = state.peer_manager.get_all_peers();
+    if let Some(pid) = peer_id {
+        let p = peers.iter().find(|p| p.id == pid)?;
+        if p.addr.is_empty() {
+            return None;
+        }
+        return Some((p.addr.clone(), p.id.clone()));
+    }
+    let p = peers.iter().find(|p| p.addr == supplied_addr)?;
+    Some((p.addr.clone(), p.id.clone()))
+}
+
 // ── 自动下载状态 ──
-async fn auto_download_http(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+// 对等面：必须带代理签名的 DID 头，否则 403（此前无任何身份校验，
+// 任意结构合法证书持有者可读取本机设置）。
+async fn auto_download_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if crate::file_auth::did_from_headers(&headers, &state.internal_did_key).is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "缺少可信设备身份（请经 mTLS 访问）".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let enabled = crate::db::get_auto_download(&state.pool).await;
-    Json(serde_json::json!({"enabled": enabled}))
+    Json(serde_json::json!({"enabled": enabled})).into_response()
 }
 
 // ── 本端前端发送 file_offer（POST /api/offer_file） ──
 #[derive(Deserialize)]
 struct OfferFileRequest {
     peer_addr: String,
+    /// 目标对端 DID（新前端必带）；后端据此从 peer 表取可信地址，
+    /// 前端给的 peer_addr 仅作无 peer_id 时的兼容校验。
+    #[serde(default)]
+    peer_id: Option<String>,
     file_name: String,
     file_size: u64,
     sender_msg_id: i64,
@@ -561,9 +766,33 @@ async fn offer_file_http(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<OfferFileRequest>,
 ) -> impl IntoResponse {
+    // 地址解析：只认后端 peer 表（防前端过期/被篡改地址把 offer 发往任意主机）。
+    let (target_addr, target_peer_id) =
+        match resolve_peer_target(&state, payload.peer_id.as_deref(), &payload.peer_addr) {
+            Some(v) => v,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "目标设备不在已知设备表中".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+    // 文件门禁：接收方须为用户已确认的 Trusted，否则拒绝发起。
+    if !peer_is_trusted_for_file(&state.pool, &target_peer_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "请先在对话中确认对方设备后才能发送文件".to_string(),
+            }),
+        )
+            .into_response();
+    }
     println!(
         "[Web Server] file_offer: {} -> {}",
-        payload.file_name, payload.peer_addr
+        payload.file_name, target_addr
     );
     let my_id = crate::db::get_user_id(&state.pool)
         .await
@@ -579,8 +808,7 @@ async fn offer_file_http(
         "file_size": payload.file_size,
         "sender_msg_id": payload.sender_msg_id,
     });
-    match crate::network::messaging::send_json_via_ws(&payload.peer_addr, &offer.to_string()).await
-    {
+    match crate::network::messaging::send_json_via_ws(&target_addr, &offer.to_string()).await {
         Ok(_) => Json(serde_json::json!({"success": true})).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -604,8 +832,8 @@ async fn start_send_http(
     headers: HeaderMap,
     Json(payload): Json<StartSendRequest>,
 ) -> impl IntoResponse {
-    // S7：从 mTLS 代理注入的可信头取对端 DID；缺失或格式非法 → 403。
-    let did = match crate::file_auth::did_from_headers(&headers) {
+    // S7：从 mTLS 代理注入的签名头取对端 DID；缺失或签名无效 → 403。
+    let did = match crate::file_auth::did_from_headers(&headers, &state.internal_did_key) {
         Some(d) => d,
         None => {
             eprintln!("[S7] /api/start_send 拒绝：缺少可信设备身份头");
@@ -949,7 +1177,11 @@ async fn upload_to_receiver(
 
         let sent = match client.post(&upload_url).multipart(form).send().await {
             Ok(resp) if resp.status().is_success() => {
-                println!("[WebServer] ✓ 分块 {}/{}", chunk_index + 1, total_chunks);
+                println!(
+                    "[WebServer] ✓ 分块 {}/{}",
+                    chunk_index.saturating_add(1),
+                    total_chunks
+                );
                 // 用服务端回报的 received 为准，兼容重试与偏移修正。
                 match resp.json::<serde_json::Value>().await {
                     Ok(body) => {
@@ -976,7 +1208,11 @@ async fn upload_to_receiver(
                 true
             }
             Ok(resp) => {
-                eprintln!("[S8] 分块 {} 被拒: HTTP {}", chunk_index + 1, resp.status());
+                eprintln!(
+                    "[S8] 分块 {} 被拒: HTTP {}",
+                    chunk_index.saturating_add(1),
+                    resp.status()
+                );
                 // 409 时读取服务端正确偏移；其他错误直接重试。
                 if resp.status() == reqwest::StatusCode::CONFLICT {
                     if let Ok(body) = resp.json::<serde_json::Value>().await {
@@ -994,7 +1230,11 @@ async fn upload_to_receiver(
                 false
             }
             Err(e) => {
-                eprintln!("[S8] 分块 {} 发送失败: {}", chunk_index + 1, e);
+                eprintln!(
+                    "[S8] 分块 {} 发送失败: {}",
+                    chunk_index.saturating_add(1),
+                    e
+                );
                 false
             }
         };
@@ -1062,15 +1302,41 @@ async fn upload_to_receiver(
 struct RequestFilePayload {
     sender_addr: String,
     sender_msg_id: i64,
+    /// 发送方对端 DID（新前端必带）；后端据此解析可信地址并过信任门禁。
+    #[serde(default)]
+    sender_id: Option<String>,
 }
 
 async fn request_file_http(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<RequestFilePayload>,
 ) -> impl IntoResponse {
+    // 地址解析与文件门禁：发送方须为已知 peer 且已被用户确认 Trusted。
+    let (target_addr, sender_peer_id) =
+        match resolve_peer_target(&state, payload.sender_id.as_deref(), &payload.sender_addr) {
+            Some(v) => v,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error: "发送方不在已知设备表中".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
+    if !peer_is_trusted_for_file(&state.pool, &sender_peer_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "请先在对话中确认对方设备后才能接收文件".to_string(),
+            }),
+        )
+            .into_response();
+    }
     println!(
         "[手动下载] 接收端请求文件: msg_id={}, 发送端地址={}",
-        payload.sender_msg_id, payload.sender_addr
+        payload.sender_msg_id, target_addr
     );
 
     let my_id = crate::db::get_user_id(&state.pool)
@@ -1083,9 +1349,7 @@ async fn request_file_http(
         "from_id": my_id,
     });
 
-    match crate::network::messaging::send_json_via_ws(&payload.sender_addr, &req_msg.to_string())
-        .await
-    {
+    match crate::network::messaging::send_json_via_ws(&target_addr, &req_msg.to_string()).await {
         Ok(_) => Json(serde_json::json!({"success": true})).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -1124,12 +1388,14 @@ async fn get_peers_http(State(state): State<Arc<AppState>>) -> impl IntoResponse
 async fn serve_index(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Response {
     let mut resp = serve_assets(axum::extract::Path("index.html".to_string()))
         .await
         .into_response();
     // 仅回环访问自动下发会话 Cookie；远程访问必须走 /api/login。
-    if addr.ip().is_loopback() {
+    // Host 白名单防 DNS 重绑定：恶意域名解析到回环时不下发 Cookie。
+    if addr.ip().is_loopback() && request_host_allowed(&headers, state.lan_web_enabled) {
         set_session_cookie(resp.headers_mut(), &state.session_token);
     }
     resp
@@ -1346,11 +1612,20 @@ async fn websocket_handler(
     }
     // S6：对等面经 mTLS 代理后源地址是 127.0.0.1，不能只看 IP。
     let is_local = !state.peer_mode && addr.ip().is_loopback();
-    ws.on_upgrade(move |socket| handle_websocket(socket, state, is_local))
+    // 经 mTLS 代理的连接带有签名 DID 头；据此判定「对等连接」并与首帧
+    // 认证身份做通道绑定（防认证帧跨端重放）；无签名头、非本机 UI 的
+    // 连接按未认证对端处理。
+    let proxy_did = crate::file_auth::did_from_headers(&headers, &state.internal_did_key);
+    ws.on_upgrade(move |socket| handle_websocket(socket, state, is_local, proxy_did))
 }
 
 // 处理 WebSocket 连接
-async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: bool) {
+async fn handle_websocket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    is_local: bool,
+    proxy_did: Option<String>,
+) {
     let (mut sender, mut receiver) = socket.split();
 
     println!("[WebSocket] 新的 WebSocket 连接 (本机 UI: {})", is_local);
@@ -1359,23 +1634,31 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
     // 未认证的对等端不能发送任何业务消息。
     let mut peer_identity: Option<WsPeer> = None;
 
-    // 订阅广播频道并转发给此 WebSocket 客户端
-    let mut broadcast_rx: broadcast::Receiver<String> = state.ws_broadcast.subscribe();
-    let forward_handle = tokio::spawn(async move {
-        loop {
-            match broadcast_rx.recv().await {
-                Ok(msg) => {
-                    if sender.send(Message::Text(msg)).await.is_err() {
-                        break;
+    // 广播订阅门禁（此前任何连接建立即订阅，未认证即可被动接收全部消息）：
+    // - 经代理的对等连接：永不订阅 UI 广播（对端不需要本机 UI 事件，
+    //   订阅即跨会话信息泄露）；
+    // - 本机 UI 直连：订阅广播（原有行为）；
+    // - 其余（直连内部端口的非本机连接）：不订阅，按对等端要求首帧认证。
+    let forward_handle = if is_local && proxy_did.is_none() {
+        let mut broadcast_rx: broadcast::Receiver<String> = state.ws_broadcast.subscribe();
+        Some(tokio::spawn(async move {
+            loop {
+                match broadcast_rx.recv().await {
+                    Ok(msg) => {
+                        if sender.send(Message::Text(msg)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // Lagged（滞后）或 Closed（不会发生）：继续接收
+                        continue;
                     }
                 }
-                Err(_) => {
-                    // Lagged（滞后）或 Closed（不会发生）：继续接收
-                    continue;
-                }
             }
-        }
-    });
+        }))
+    } else {
+        None
+    };
 
     // 接收消息
     while let Some(msg) = receiver.next().await {
@@ -1401,6 +1684,18 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                     .await
                     {
                         Ok(peer) => {
+                            // 通道绑定：经 mTLS 代理的连接，认证帧身份必须
+                            // 与证书派生的签名 DID 一致。否则攻击者可在
+                            // 120 秒窗口内把截获的他人认证帧重放到本端
+                            // （nonce 缓存是本进程的，必然未见过该 nonce）。
+                            if let Some(expected_did) = &proxy_did {
+                                if peer.device_id != *expected_did {
+                                    eprintln!(
+                                        "[WebSocket] 认证帧身份与 mTLS 证书不一致 —— 关闭连接"
+                                    );
+                                    break;
+                                }
+                            }
                             println!("[WebSocket] 对端身份认证通过: {}", peer.device_id);
                             peer_identity = Some(peer);
                             continue; // 认证帧本身不转发
@@ -1421,6 +1716,17 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                 if let Some(ref peer) = peer_identity {
                     let mut val = val;
                     auth::bind_identity(&mut val, peer);
+                    // 显示名同样不信任对端自述：按已认证 DID 从 peer 表反查
+                    // 已知名称覆盖，查不到则用 DID 前 8 位占位。
+                    if let Some(obj) = val.as_object_mut() {
+                        let safe_name = state
+                            .peer_manager
+                            .get_peer(&peer.device_id)
+                            .map(|p| p.name.clone())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| peer.device_id.chars().take(8).collect::<String>());
+                        obj.insert("from_name".to_string(), serde_json::json!(safe_name));
+                    }
                     let stream_id = val
                         .get("stream_id")
                         .and_then(|v| v.as_str())
@@ -1456,9 +1762,10 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             {
                                 match save_message_to_db(&state.pool, &message).await {
                                     Ok(msg_id) => {
+                                        // 安全：不把消息正文打进日志，仅记长度与 id。
                                         println!(
-                                            "[WebSocket] 流式完成: {} (id={})",
-                                            message.content.chars().take(40).collect::<String>(),
+                                            "[WebSocket] 流式完成: len={} (id={})",
+                                            message.content.chars().count(),
                                             msg_id
                                         );
                                         // 重新广播（带 id）
@@ -1516,7 +1823,14 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             .unwrap_or("")
                             .to_string();
 
-                        let auto_dl = crate::db::get_auto_download(&state.pool).await;
+                        // 文件门禁：自动接受仅对用户已确认的 Trusted 发送方生效；
+                        // TOFU 发送方走 offered 待确认分支，用户确认设备后才可接收。
+                        let sender_trusted = matches!(
+                            crate::trust::get(&state.pool, from_id).await,
+                            Ok(Some(rec)) if rec.trust_state.allows_file_transfer()
+                        );
+                        let auto_dl =
+                            sender_trusted && crate::db::get_auto_download(&state.pool).await;
                         if auto_dl {
                             // 自动下载开启 → 通知发送端开始上传
                             let accept = serde_json::json!({
@@ -1539,10 +1853,7 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             }
                         } else {
                             // 自动下载关闭 → 创建 offered 记录并通知前端
-                            let timestamp = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs() as i64;
+                            let timestamp = crate::heartbeat::now_secs();
                             if let Ok(msg_id) = crate::db::create_offered_file_record(
                                 &state.pool,
                                 from_id,
@@ -1582,13 +1893,28 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             "[WebSocket] 收到 file_accept for msg_id={}, 开始上传",
                             sender_msg_id
                         );
-                        // 更新 DB 状态
-                        let _ = crate::db::update_file_status_by_id(
-                            &state.pool,
-                            sender_msg_id,
-                            "uploading",
-                        )
-                        .await;
+                        // 记录归属绑定：只有记录接收方等于已认证 DID 时才允许
+                        // 状态迁移（此前任意已认证对端可篡改任意记录状态）。
+                        let accept_from_id =
+                            val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let owned = !accept_from_id.is_empty()
+                            && crate::db::get_sender_file_by_msg_id_for_peer(
+                                &state.pool,
+                                sender_msg_id,
+                                accept_from_id,
+                            )
+                            .await
+                            .is_ok();
+                        if owned {
+                            let _ = crate::db::update_file_status_by_id(
+                                &state.pool,
+                                sender_msg_id,
+                                "uploading",
+                            )
+                            .await;
+                        } else {
+                            eprintln!("[S7] WS file_accept 拒绝：记录不属于已认证对端");
+                        }
                     } else if msg_type == "file_request" {
                         // ── 对方请求开始发送文件（手动下载） ──
                         let sender_msg_id = val
@@ -1622,6 +1948,16 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             || crate::file_auth::claim_once(from_id, sender_msg_id).is_err()
                         {
                             eprintln!("[S7] WS file_request 拒绝：身份无效或重复请求");
+                            continue;
+                        }
+
+                        // 文件门禁：请求方须为用户已确认的 Trusted 设备。
+                        let requester_trusted = matches!(
+                            crate::trust::get(&state.pool, from_id).await,
+                            Ok(Some(rec)) if rec.trust_state.allows_file_transfer()
+                        );
+                        if !requester_trusted {
+                            eprintln!("[S7] WS file_request 拒绝：请求方未确认信任");
                             continue;
                         }
 
@@ -1928,6 +2264,21 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                             .and_then(|v| v.as_i64())
                             .unwrap_or(0);
                         println!("[WebSocket] 收到 file_not_found: msg_id={}", sender_msg_id);
+                        // 记录归属绑定：仅当记录发送方等于已认证 DID 时才允许
+                        // 置 invalid（此前任意对端可令任意传输记录失效）。
+                        let owned: bool = sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM messages \
+                             WHERE sender_msg_id = ? AND sender_id = ?)",
+                        )
+                        .bind(sender_msg_id.to_string())
+                        .bind(&peer.device_id)
+                        .fetch_one(&state.pool)
+                        .await
+                        .unwrap_or(false);
+                        if !owned {
+                            eprintln!("[S7] WS file_not_found 拒绝：记录不属于已认证对端");
+                            continue;
+                        }
                         let _ = crate::db::update_file_status_by_sender_msg_id(
                             &state.pool,
                             &sender_msg_id.to_string(),
@@ -1955,9 +2306,11 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                         {
                             match save_message_to_db(&state.pool, &message).await {
                                 Ok(msg_id) => {
+                                    // 安全：日志不含发言者真实显示名与正文，仅记长度与 id。
                                     println!(
-                                        "[WebSocket] 消息已保存: {} 说: {} (id={})",
-                                        message.from_name, message.content, msg_id
+                                        "[WebSocket] 消息已保存: len={} (id={})",
+                                        message.content.chars().count(),
+                                        msg_id
                                     );
                                     let broadcast_msg = serde_json::json!({
                                         "id": msg_id,
@@ -1988,7 +2341,12 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
                                 Err(e) => eprintln!("[WebSocket] 保存消息失败: {}", e),
                             }
                         } else {
-                            eprintln!("[WebSocket] 无法解析消息: {}", &text[..text.len().min(100)]);
+                            // 按字符数截取（字节切片在多字节字符边界会 panic；
+                            // release 下 panic=abort 即远程单包崩溃）。
+                            eprintln!(
+                                "[WebSocket] 无法解析消息: {}",
+                                text.chars().take(100).collect::<String>()
+                            );
                         }
                     }
                 }
@@ -2005,7 +2363,9 @@ async fn handle_websocket(socket: WebSocket, state: Arc<AppState>, is_local: boo
         }
     }
 
-    forward_handle.abort();
+    if let Some(h) = forward_handle {
+        h.abort();
+    }
 }
 
 // 保存消息到数据库
@@ -2038,7 +2398,7 @@ async fn existing_downloading_path(
     let mut name = String::new();
     if !sender_msg_id.is_empty() {
         if let Ok(Some(n)) =
-            crate::db::get_downloading_file_by_sender_msg_id(pool, sender_msg_id).await
+            crate::db::get_downloading_file_by_sender_msg_id(pool, sender_id, sender_msg_id).await
         {
             name = n;
         }
@@ -2082,7 +2442,7 @@ async fn upload_file_http(
 
     // S7：发送者身份一律取自 mTLS 代理注入的可信 DID，不再信任 multipart
     // 里客户端自带的 peer_id 字段（攻击者可伪造）。
-    let trusted_did = match crate::file_auth::did_from_headers(&headers) {
+    let trusted_did = match crate::file_auth::did_from_headers(&headers, &state.internal_did_key) {
         Some(d) => d,
         None => {
             eprintln!("[S7] /api/upload 拒绝：缺少可信设备身份头");
@@ -2097,7 +2457,7 @@ async fn upload_file_http(
     };
     // 信任表门禁：撤销/换钥的对端不得上传。
     let identity = match crate::trust::get(&state.pool, &trusted_did).await {
-        Ok(Some(i)) if i.trust_state.allows_connection() => i,
+        Ok(Some(i)) if i.trust_state.allows_file_transfer() => i,
         _ => {
             eprintln!("[S7] /api/upload 拒绝：对端未被信任或已撤销");
             return (
@@ -2162,7 +2522,11 @@ async fn upload_file_http(
             "chunk_total" => {
                 if let Ok(text) = field.text().await {
                     chunk_total = text.parse().unwrap_or(0);
-                    println!("[Web Server] 分块信息: {}/{}", chunk_index + 1, chunk_total);
+                    println!(
+                        "[Web Server] 分块信息: {}/{}",
+                        chunk_index.saturating_add(1),
+                        chunk_total
+                    );
                 }
             }
             "sender_msg_id" => {
@@ -2375,17 +2739,17 @@ async fn upload_file_http(
                 .map(|m| m.len())
                 .unwrap_or(0);
 
-            if existing_size == file_size {
-                // 大小完全相同 → 秒传：直接复用已有文件，写入数据库记录
+            // 秒传必须同时校验内容哈希：仅凭文件名+大小相同即可冒领
+            // 既有文件的来源记录（知道对方目录内文件名与字节数即可）。
+            let sha_matches = matches!(declared_sha256.as_deref(), Some(exp) if crate::file_integrity::verify_sha256_file(&candidate, exp).await.unwrap_or(false));
+            if existing_size == file_size && sha_matches {
+                // 大小与 SHA-256 完全相同 → 秒传：直接复用已有文件，写入数据库记录
                 println!(
                     "[Web Server] ✓ 秒传命中: {:?} (大小相同: {} 字节)",
                     candidate, file_size
                 );
 
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64;
+                let timestamp = crate::heartbeat::now_secs();
 
                 // 秒传路径：先检查 offered 记录
                 let instant_path = candidate.to_str().unwrap_or("").to_string();
@@ -2429,8 +2793,7 @@ async fn upload_file_http(
                         "file_id": instant_path.split('/').next_back().unwrap_or(&file_name),
                         "file_name": file_name,
                         "sender_msg_id": sender_msg_id,
-                        "timestamp": std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+                        "timestamp": crate::heartbeat::now_secs(),
                     });
                     let _ = state.ws_broadcast.send(full_msg.to_string());
                     #[cfg(feature = "desktop")]
@@ -2482,8 +2845,7 @@ async fn upload_file_http(
                                 "file_id": instant_path.split('/').next_back().unwrap_or(&file_name),
                                 "file_name": file_name,
                                 "sender_msg_id": sender_msg_id,
-                                "timestamp": std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+                                "timestamp": crate::heartbeat::now_secs(),
                             });
                             let _ = state.ws_broadcast.send(full_msg.to_string());
                             #[cfg(feature = "desktop")]
@@ -2548,7 +2910,12 @@ async fn upload_file_http(
     } else {
         // 后续块：从数据库按 sender_msg_id 查询正在下载的文件名（多文件并发隔离）
         let target = if !sender_msg_id.is_empty() {
-            crate::db::get_downloading_file_by_sender_msg_id(&state.pool, &sender_msg_id).await
+            crate::db::get_downloading_file_by_sender_msg_id(
+                &state.pool,
+                &sender_id,
+                &sender_msg_id,
+            )
+            .await
         } else {
             crate::db::get_downloading_file(&state.pool, &sender_id).await
         };
@@ -2706,17 +3073,14 @@ async fn upload_file_http(
 
     println!(
         "[Web Server] ✓ 分块 {}/{} 已写入临时文件，大小: {} 字节",
-        chunk_index + 1,
+        chunk_index.saturating_add(1),
         chunk_total,
         chunk_data.len()
     );
 
     // 第一块时创建/更新数据库记录，并广播初始消息给前端
     if chunk_index == 0 {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
+        let timestamp = crate::heartbeat::now_secs();
 
         let file_path = final_path.to_str().unwrap_or("").to_string();
 
@@ -2846,10 +3210,23 @@ async fn upload_file_http(
                     }
                 }
             }
-            None => eprintln!(
-                "[S8] 客户端未声明 sha256，跳过校验（宽松模式），file={}",
-                final_file_name
-            ),
+            None => {
+                // 对等面强制完整性：未声明哈希的上传在收尾时拒绝并删临时文件，
+                // 不再宽松放行（配合发送者绑定防跨发送者篡改后无校验落盘）。
+                eprintln!(
+                    "[S8] 客户端未声明 sha256，拒绝完成，file={}",
+                    final_file_name
+                );
+                let _ = tokio::fs::remove_file(&temp_path).await;
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "status": "sha256_required",
+                        "error": "缺少 sha256 声明",
+                    })),
+                )
+                    .into_response();
+            }
         }
 
         // 最后一块写完：将临时文件重命名为最终文件（原子操作）。
@@ -2916,7 +3293,7 @@ async fn upload_file_http(
                             "file_id": file_id,
                             "file_name": final_file_name,
                             "sender_msg_id": sender_msg_id,
-                            "timestamp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+                            "timestamp": crate::heartbeat::now_secs(),
                         });
                         let _ = state.ws_broadcast.send(full_msg.to_string());
                         #[cfg(feature = "desktop")]
@@ -2938,20 +3315,20 @@ async fn upload_file_http(
                                 .map(|p| p.name.clone())
                                 .unwrap_or_default();
                             let _ = app.emit(
-                            "new-message",
-                            serde_json::json!({
-                                "id": msg_id,
-                                "from_id": sender_id,
-                                "from_name": sender_name,
-                                "msg_type": "file",
-                                "file_status": "accepted",
-                                "file_path": final_path.to_str().unwrap_or(""),
-                                "file_size": file_size,
-                                "content": final_file_name,
-                                "file_name": final_file_name,
-                                "timestamp": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-                            }),
-                        );
+                                "new-message",
+                                serde_json::json!({
+                                    "id": msg_id,
+                                    "from_id": sender_id,
+                                    "from_name": sender_name,
+                                    "msg_type": "file",
+                                    "file_status": "accepted",
+                                    "file_path": final_path.to_str().unwrap_or(""),
+                                    "file_size": file_size,
+                                    "content": final_file_name,
+                                    "file_name": final_file_name,
+                                    "timestamp": crate::heartbeat::now_secs()
+                                }),
+                            );
                         }
                     }
                     Err(e) => eprintln!("[Web Server] ✗ 更新文件状态失败: {}", e),
@@ -2995,26 +3372,29 @@ async fn accept_file_http(
     println!("[Web Server] 收到接受文件请求: file_id={}", file_id);
     println!("[Web Server] save_path: {:?}", payload.save_path);
 
-    // 先列出所有文件消息，方便调试
-    println!("[Web Server] 查询所有文件消息...");
-    if let Ok(rows) = crate::db::get_all_file_messages(&state.pool, 10).await {
-        for (id, sender, content, path, status) in rows {
-            println!(
-                "[Web Server]   ID={}, sender={}, content={}, path={}, status={}",
-                id, sender, content, path, status
-            );
+    // 安全：file_id 来自 URL 路径，先净化并转义 LIKE 通配符（%/_），
+    // 防止扩大命中范围到任意 pending 记录。（旧调试代码会把全部文件
+    // 消息路径打到日志，已删除。）
+    let safe_id = match crate::pathsafe::sanitize_filename(&file_id) {
+        Ok(id) => id,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("非法文件标识: {}", e),
+                }),
+            )
+                .into_response();
         }
-    }
-
-    // 从数据库查询文件信息 - 使用 file_path LIKE 模糊匹配
-    let query_pattern = format!("%{}%", file_id);
-    println!("[Web Server] 查询模式: {}", query_pattern);
+    };
+    let escaped = safe_id
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let query_pattern = format!("%{}%", escaped);
 
     let row = match crate::db::get_pending_file_by_path(&state.pool, &query_pattern).await {
-        Ok(Some((path, name))) => {
-            println!("[Web Server] ✓ 找到匹配的 pending 文件记录");
-            (path, name)
-        }
+        Ok(Some((path, name, sender))) => (path, name, sender),
         Ok(None) => {
             println!("[Web Server] ✗ 未找到匹配的 pending 文件");
             println!("[Web Server] 可能原因:");
@@ -3043,6 +3423,18 @@ async fn accept_file_http(
 
     let temp_path = row.0;
     let file_name = row.1;
+    let sender_id = row.2;
+
+    // 文件门禁：仅已确认 Trusted 的发送方文件可被手动接受落盘。
+    if !peer_is_trusted_for_file(&state.pool, &sender_id).await {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "请先确认对方设备后才能接收文件".to_string(),
+            }),
+        )
+            .into_response();
+    }
 
     // 安全：文件名最终来自对端，参与路径拼接前必须净化。
     let file_name = match crate::pathsafe::sanitize_filename(&file_name) {
@@ -3161,7 +3553,7 @@ async fn accept_file_http(
     if let Err(e) = crate::db::update_file_status_by_path(
         &state.pool,
         &temp_path,
-        final_path.to_str().unwrap(),
+        final_path.to_str().unwrap_or(""),
         "accepted",
     )
     .await
@@ -3179,7 +3571,7 @@ async fn accept_file_http(
     println!("[Web Server] ✓ 文件已接受并保存到: {:?}", final_path);
     Json(serde_json::json!({
         "success": true,
-        "path": final_path.to_str().unwrap()
+        "path": final_path.to_str().unwrap_or("")
     }))
     .into_response()
 }
@@ -3273,8 +3665,8 @@ async fn download_file_http(
 
     println!("[Web Server] 尝试读取文件: {}", file_path.display());
 
-    match fs::read(&file_path).await {
-        Ok(data) => {
+    match tokio::fs::File::open(&file_path).await {
+        Ok(file) => {
             // 根据文件扩展名设置 Content-Type（用净化后的标识判断）
             let lower = safe_id.to_ascii_lowercase();
             let content_type = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -3289,24 +3681,24 @@ async fn download_file_http(
                 "application/octet-stream"
             };
 
-            println!("[Web Server] 文件读取成功，大小: {} bytes", data.len());
-
-            Response::builder()
+            // 流式返回（此前整文件读入内存，大文件在低内存设备上可耗尽）。
+            // 文件名走 RFC 5987 编码，避免引号/控制字符破坏响应头
+            // （此前 builder().unwrap() 在非法头值时 panic）。
+            let disposition = format!("inline; filename*=UTF-8''{}", urlencoding::encode(&safe_id));
+            let stream = tokio_util::io::ReaderStream::new(file);
+            match Response::builder()
                 .header(header::CONTENT_TYPE, content_type)
-                .header(
-                    header::CONTENT_DISPOSITION,
-                    format!("inline; filename=\"{}\"", safe_id),
-                )
-                .body(Body::from(data))
-                .unwrap()
+                .header(header::CONTENT_DISPOSITION, disposition)
+                .body(Body::from_stream(stream))
+            {
+                Ok(resp) => resp,
+                Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "响应构造失败").into_response(),
+            }
         }
         Err(e) => {
             // 安全：不把完整磁盘路径回显给调用方。
             eprintln!("[Web Server] 文件不存在: {} - {}", file_path.display(), e);
-            Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::from("文件不存在"))
-                .unwrap()
+            (StatusCode::NOT_FOUND, "文件不存在").into_response()
         }
     }
 }
@@ -3795,8 +4187,8 @@ async fn serve_media_http(
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
 
-    // 防线 B：Token 校验
-    if params.token != state.media_token {
+    // 防线 B：Token 校验（恒定时间比较）
+    if !crate::auth::constant_time_eq(&params.token, &state.media_token) {
         println!("[Media] Token 校验失败");
         return (StatusCode::FORBIDDEN, "Invalid token").into_response();
     }
@@ -3887,6 +4279,33 @@ mod tests {
         // 显式开启 LAN Web + 正确令牌 → 放行；错令牌 → 拒绝
         assert!(is_ui_authorized(lan_ip, true, session, session));
         assert!(!is_ui_authorized(lan_ip, true, "wrong-token", session));
+    }
+
+    /// Host 白名单回归（防 DNS 重绑定）：回环部署只认本机 Host；
+    /// 显式开启 LAN Web 时放行（另有口令门禁）。
+    #[test]
+    fn host_allowlist_blocks_rebinding_names_on_loopback() {
+        assert!(host_name_allowed("127.0.0.1:8888", false));
+        assert!(host_name_allowed("localhost:8888", false));
+        assert!(host_name_allowed("[::1]:8888", false));
+        assert!(host_name_allowed("tauri.localhost", false));
+        assert!(!host_name_allowed("evil.example:8888", false));
+        assert!(!host_name_allowed("192.168.1.50:8888", false));
+        assert!(host_name_allowed("evil.example:8888", true));
+    }
+
+    /// 登录限速回归：同 IP 失败满 10 次后进入限速；回环语义不受影响。
+    #[test]
+    fn login_rate_limit_trips_after_ten_failures() {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        clear_login_failures(ip);
+        assert!(!login_rate_limited(ip));
+        for _ in 0..10 {
+            record_login_failure(ip);
+        }
+        assert!(login_rate_limited(ip));
+        clear_login_failures(ip);
+        assert!(!login_rate_limited(ip));
     }
 
     /// S9 回归：登录口令必须在真实入口生效，回环免登录、远程须口令匹配。
@@ -4063,11 +4482,16 @@ mod transfer_integrity_tests {
         let identity = Identity::generate_ephemeral();
         let did = identity.device_id();
         crate::trust::observe(&pool, &did, identity.spki_sha256(), Some("测试对端"), 1000).await;
+        // 上传门禁要求 Trusted（TOFU 未确认不可传文件）：种子化为已确认状态，
+        // 与真实「用户已在前端确认」路径一致。
+        crate::trust::mark_trusted(&pool, &did)
+            .await
+            .expect("标记信任失败");
         let trusted = crate::trust::get(&pool, &did)
             .await
             .unwrap()
             .expect("信任记录应已写入");
-        assert!(trusted.trust_state.allows_connection());
+        assert!(trusted.trust_state.allows_file_transfer());
 
         let pm = PeerManager::new();
         pm.add_or_update(
@@ -4085,6 +4509,7 @@ mod transfer_integrity_tests {
             session_token: "test-session-token".to_string(),
             lan_web_enabled: false,
             ws_nonces: Arc::new(ReplayCache::new()),
+            internal_did_key: [7u8; 32],
             identity: Arc::new(identity),
             peer_mode: true,
             #[cfg(feature = "desktop")]
@@ -4096,9 +4521,16 @@ mod transfer_integrity_tests {
     async fn call_upload(state: Arc<AppState>, did: &str, fields: &[Field]) -> Response {
         let bytes = build_multipart(fields);
         let mut headers = HeaderMap::new();
+        // 与生产一致：DID 头必须经内部密钥签名（裸 DID 会被拒绝）。
+        let signed = crate::tls_proxy::sign_peer_did_value(
+            &[7u8; 32],
+            did,
+            crate::heartbeat::now_secs(),
+            &[5u8; 16],
+        );
         headers.insert(
             crate::tls_proxy::PEER_DID_HEADER,
-            HeaderValue::from_str(did).unwrap(),
+            HeaderValue::from_str(&signed).unwrap(),
         );
         let req = Request::builder()
             .method("POST")

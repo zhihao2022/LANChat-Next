@@ -195,6 +195,20 @@ pub extern "system" fn Java_com_lanchat_next_FdContentProvider_nativeGetFileSize
         -1
     }
 }
+/// 供 FdContentProvider 查询真实文件名（调用方 URI 段名不可信）。
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_lanchat_next_FdContentProvider_nativeGetFileName(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    msg_id: jni::sys::jlong,
+) -> jni::sys::jstring {
+    let name = get_cached_file_name(msg_id as i64).unwrap_or_default();
+    match env.new_string(name) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
 #[cfg(target_os = "android")]
 pub fn clear_all_cached_fds() {
     let mut cache = fd_cache().lock().unwrap();
@@ -221,7 +235,7 @@ pub struct AndroidFile {
 impl AndroidFile {
     /// 从文件描述符创建 File 对象
     pub fn from_fd(fd: RawFd) -> Result<Self, String> {
-        if fd < 0 {
+        if fd < 3 {
             return Err("无效的文件描述符".to_string());
         }
         println!("[AndroidFD] 从 FD 创建文件对象: fd={}", fd);

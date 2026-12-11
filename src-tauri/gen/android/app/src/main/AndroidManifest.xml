@@ -6,23 +6,15 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     
-    <!-- 文件访问权限 -->
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" 
-        android:maxSdkVersion="32" />
-    
-    <!-- Android 13+ 媒体权限 -->
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    
-    <!-- 查询运行中的任务 -->
-    <uses-permission android:name="android.permission.GET_TASKS" />
+    <!-- 文件访问走 SAF/Share Intent 与应用专属目录，无需存储权限。
+         旧版 READ/WRITE_EXTERNAL_STORAGE、READ_MEDIA_*、GET_TASKS 已移除：
+         均无实际使用方（SAF 授权按 URI 生效），徒增权限面。 -->
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
     <application
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.lanchat"

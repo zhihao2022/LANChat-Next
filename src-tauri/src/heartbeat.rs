@@ -271,8 +271,11 @@ pub fn parse_and_verify_at(
     }
 
     // ④ 防重放。放在验签之后：否则攻击者可以灌入垃圾 nonce 把缓存打满，
-    //    把合法心跳挤掉，制造拒绝服务。
-    if !nonces.check_and_insert(nonce_b64, now) {
+    //    把合法心跳挤掉，制造拒绝服务。缓存键带上 device_id：nonce 是包内
+    //    明文字段，攻击者观察心跳后可用自身签名占用同一 nonce 干扰受害者包；
+    //    按发送者分键后跨发送者占用不再命中同一条目。
+    let nonce_key = format!("{device_id}:{nonce_b64}");
+    if !nonces.check_and_insert(&nonce_key, now) {
         return Err(HeartbeatError::Replay);
     }
 
