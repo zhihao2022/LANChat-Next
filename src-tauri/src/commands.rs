@@ -52,8 +52,9 @@ fn calculate_optimal_chunk_size(_file_size: usize) -> usize {
         let mut sys = System::new_all();
         sys.refresh_all();
 
-        // 获取可用内存（字节）
-        let available_memory = sys.available_memory() as usize * 1024; // sysinfo 返回的是 KB
+        // 获取可用内存（字节）。sysinfo 0.30 的 available_memory() 返回字节
+        // （旧注释误作 KB 并 *1024，导致预算被放大 1024 倍、恒钳上限）。
+        let available_memory = sys.available_memory() as usize;
 
         // 使用可用内存的 80%（大胆使用内存以获得更快的速度）
         let max_chunk_memory = available_memory * 80 / 100;
@@ -119,18 +120,29 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     let message_id = if let Some(existing_id) = pre_saved_msg_id {
         Some(existing_id)
     } else {
-        crate::db::save_file_message(
-            &state.pool,
-            peer_id.clone(),
-            file_name.clone(),
-            file_size,
-            file_path_for_db.clone(),
-            file_status,
-            overall_status,
+        // 建记录失败必须中止：此前 .ok() 吞错后以空 sender_msg_id 匿名上传，
+        // 接收端只能按发送者猜最近记录，并发同名文件会串话。
+        Some(
+            crate::db::save_file_message(
+                &state.pool,
+                peer_id.clone(),
+                file_name.clone(),
+                file_size,
+                file_path_for_db.clone(),
+                file_status,
+                overall_status,
+            )
+            .await
+            .map_err(|e| format!("保存文件消息失败: {}", e))?,
         )
-        .await
-        .ok()
     };
+
+    // content:// 发送文件在建记录后登记持久化授权（供后续打开/分享白名单校验）
+    if file_path_for_db.starts_with("content://") {
+        if let Some(mid) = message_id {
+            let _ = crate::db::add_persisted_uri(&state.pool, &file_path_for_db, mid).await;
+        }
+    }
 
     // 统一修正 fd: 路径为 fd:{msg_id}（媒体服务器按 msg_id 查 FD 缓存）
     if let Some(mid) = message_id {
@@ -142,6 +154,22 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
+    // 错误清理：本次新建的记录在任何失败路径上同步删除。pre_saved 的 FD 场景
+    // 记录不删（调用方已缓存 fd:{id} 并可能在上传中读它）但必须置失败终态：
+    // 调用方（send_file_from_fd）对本函数的 Err 不做清理，若原样保留会留下
+    // status=sent/file_status=uploading 的永久幽灵记录。离线路径在下方提前
+    // return、不走清理，pending 记录不受影响。替代原先仅网络错误 spawn 删除、
+    // 其余 `?` 路径留下永久 uploading 幽灵记录的行为。
+    let cleanup_new_record = |pool: sqlx::Pool<sqlx::Sqlite>, mid: Option<i64>| async move {
+        if let Some(id) = mid {
+            if pre_saved_msg_id.is_none() {
+                let _ = crate::db::delete_message_by_id(&pool, id).await;
+            } else {
+                let _ = crate::db::mark_message_failed(&pool, id).await;
+            }
+        }
+    };
+
     if !is_online {
         println!("[Command] 对方离线，文件保存为待上线");
         return Ok(serde_json::json!({
@@ -150,17 +178,22 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     }
 
     // 获取自己的 ID（发送者 ID）
-    let my_id = crate::db::get_user_id(&state.pool).await?;
+    let my_id = match crate::db::get_user_id(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            cleanup_new_record(state.pool.clone(), message_id).await;
+            return Err(e);
+        }
+    };
 
-    // 获取接收方的可用内存
+    // 获取接收方的可用内存（按 device_id 精确查找；旧实现按地址前缀匹配
+    // 会误配同前缀 IP 且对 IPv6 永不命中——分块上限已统一 50MiB，
+    // 此值仅供日志参考，不再参与分块计算）。
     let receiver_memory_mb = if let Some(ps) = peer_state {
         let peers = ps.manager.get_all_peers();
         peers
             .iter()
-            .find(|p| {
-                p.addr
-                    .starts_with(peer_addr.split(':').next().unwrap_or(""))
-            })
+            .find(|p| p.id == peer_id)
             .map(|p| p.available_memory_mb)
             .unwrap_or(1024)
     } else {
@@ -172,12 +205,9 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     // 分块上传
     let chunk_size = calculate_optimal_chunk_size(file_size);
 
-    // 根据接收方内存调整分块大小（取发送方和接收方的最小值）
-    let max_chunk_for_receiver = std::cmp::max(
-        50 * 1024 * 1024,
-        receiver_memory_mb as usize * 1024 * 1024 / 4,
-    );
-    let adjusted_chunk_size = std::cmp::min(chunk_size, max_chunk_for_receiver);
+    // 分块大小：calculate_optimal_chunk_size 已钳制在 [10MiB, 50MiB]，
+    // 与接收端 64MiB 请求体上限对齐（旧 max(50MiB, recv/4) 调整恒不生效、已删除）。
+    let adjusted_chunk_size = chunk_size;
 
     println!(
         "[Command] 原始分块大小: {} MB, 调整后: {} MB",
@@ -185,7 +215,7 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         adjusted_chunk_size / (1024 * 1024)
     );
 
-    let total_chunks = file_size.div_ceil(adjusted_chunk_size);
+    let total_chunks = std::cmp::max(1, file_size.div_ceil(adjusted_chunk_size));
 
     println!(
         "[Command] 开始分块上传: 文件大小={}, 分块大小={}, 总分块数={}",
@@ -193,9 +223,22 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     );
 
     // S6：mTLS HTTPS（不再明文 HTTP）
-    let client = crate::tls::https_client_for(&peer_addr)?;
+    let client = match crate::tls::https_client_for(&peer_addr) {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup_new_record(state.pool.clone(), message_id).await;
+            return Err(e);
+        }
+    };
 
     let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
+
+    // SHA-256 增量哈希：随分块读取累积，在最后一块上声明（接收端收尾强制校验，
+    // 也覆盖单块秒传）。不在发送前单独扫一遍文件：SAF 的 fd 可能是不可 seek
+    // 的管道，预扫描+seek 会失败（此前本发送路径从不声明 sha256，beta.4 起
+    // 被接收端强制校验拒绝，见 web_server 的 sha256_required）。
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
 
     let mut offset = 0;
     let mut chunk_index: usize = 0;
@@ -207,9 +250,20 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         let mut bytes_read = 0;
 
         while bytes_read < adjusted_chunk_size {
-            let n = tokio::io::AsyncReadExt::read(&mut file, &mut buf[bytes_read..])
+            // 最多读到声明剩余字节（防文件在发送期间变大、越界读取尾部）
+            let slice_end = std::cmp::min(buf.len(), bytes_read + file_size.saturating_sub(offset));
+            if slice_end <= bytes_read {
+                break;
+            }
+            let n = match tokio::io::AsyncReadExt::read(&mut file, &mut buf[bytes_read..slice_end])
                 .await
-                .map_err(|e| format!("读取文件失败: {}", e))?;
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    cleanup_new_record(state.pool.clone(), message_id).await;
+                    return Err(format!("读取文件失败: {}", e));
+                }
+            };
 
             if n == 0 {
                 break;
@@ -218,12 +272,14 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
             bytes_read += n;
         }
 
-        if bytes_read == 0 {
+        if bytes_read == 0 && !(file_size == 0 && chunk_index == 0) {
             break;
         }
 
         buf.truncate(bytes_read);
         let n = bytes_read;
+        hasher.update(&buf);
+        let is_last_chunk = offset + n >= file_size;
 
         // 构造 multipart 请求
         // 计算当前累计速度（发送给接收端直接展示）
@@ -240,20 +296,30 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
 
         let sender_msg_id_str = message_id.map(|id| id.to_string()).unwrap_or_default();
 
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .text("peer_id", my_id.clone())
             .text("file_name", file_name.clone())
             .text("file_size", file_size.to_string())
             .text("chunk_index", chunk_index.to_string())
             .text("chunk_total", total_chunks.to_string())
             .text("sender_msg_id", sender_msg_id_str)
-            .text("speed_mb_s", format!("{:.1}", speed_mb_s))
-            .part(
-                "chunk",
-                reqwest::multipart::Part::bytes(buf.clone())
-                    .mime_str("application/octet-stream")
-                    .map_err(|e| format!("设置 MIME 类型失败: {}", e))?,
+            .text("speed_mb_s", format!("{:.1}", speed_mb_s));
+        if is_last_chunk {
+            form = form.text(
+                "sha256",
+                data_encoding::HEXLOWER.encode(&hasher.clone().finalize()),
             );
+        }
+        let chunk_part = match reqwest::multipart::Part::bytes(buf.clone())
+            .mime_str("application/octet-stream")
+        {
+            Ok(p) => p,
+            Err(e) => {
+                cleanup_new_record(state.pool.clone(), message_id).await;
+                return Err(format!("设置 MIME 类型失败: {}", e));
+            }
+        };
+        let form = form.part("chunk", chunk_part);
 
         println!(
             "[Command] 上传分块 {}/{}, 大小: {} 字节",
@@ -262,20 +328,13 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
             n
         );
 
-        let response = client
-            .post(&upload_url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| {
-                if let Some(id) = message_id {
-                    let pool = state.pool.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::db::delete_message_by_id(&pool, id).await;
-                    });
-                }
-                format!("上传分块失败: {}", describe_reqwest_error(&e))
-            })?;
+        let response = match client.post(&upload_url).multipart(form).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_new_record(state.pool.clone(), message_id).await;
+                return Err(format!("上传分块失败: {}", describe_reqwest_error(&e)));
+            }
+        };
 
         if !response.status().is_success() {
             let error_text = response
@@ -284,9 +343,9 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
                 .unwrap_or_else(|_| "无法读取错误信息".to_string());
             eprintln!("[Command] ✗ 上传分块失败: {}", error_text);
 
-            if let Some(id) = message_id {
-                let _ = crate::db::delete_message_by_id(&state.pool, id).await;
-            }
+            // 与其他失败路径统一走 cleanup：新建记录删除、pre_saved 置失败终态
+            //（此前此处直删对 pre_saved 也删，与 cleanup 的豁免语义不一致）
+            cleanup_new_record(state.pool.clone(), message_id).await;
 
             return Err(format!("上传分块失败: {}", error_text));
         }
@@ -334,6 +393,15 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
+    // 尺寸不变量：实际发送字节必须与声明一致，否则视为文件已变更/截断，
+    // 同步清理本次记录并报错（禁止假成功标 sent）。
+    if offset != file_size {
+        cleanup_new_record(state.pool.clone(), message_id).await;
+        return Err(format!(
+            "文件大小已变化（声明 {file_size} 字节，实际发送 {offset} 字节），已取消本次发送"
+        ));
+    }
+
     let total_time = start_time.elapsed().as_secs_f64();
     let avg_speed = file_size as f64 / (1024.0 * 1024.0) / total_time;
     println!(
@@ -364,14 +432,17 @@ use std::os::unix::io::FromRawFd;
 pub async fn close_android_fd(#[allow(unused_variables)] fd: i32) {
     #[cfg(target_os = "android")]
     {
-        // fd < 3 为标准输入/输出/错误，永不合法，拒绝关闭。
-        if fd >= 3 {
+        // 只关闭已登记的共享 fd（未登记的一律拒绝：防脚本关任意进程 fd）。
+        if fd >= 3 && crate::android_fd::is_registered_shared_fd(fd) {
+            crate::android_fd::unregister_shared_fd(fd);
             // 在 Rust 中，使用 from_raw_fd 接管 FD 的所有权。
             // 当这个 block 结束时，_file 会被 drop，Rust 会自动安全地调用底层的 close(fd)
             unsafe {
                 let _file = std::fs::File::from_raw_fd(fd);
             }
             println!("[Rust] 成功释放被取消的共享文件描述符: {}", fd);
+        } else if fd >= 3 {
+            eprintln!("[Rust] 拒绝关闭未登记的 fd: {}", fd);
         }
     }
 }
@@ -420,20 +491,52 @@ pub async fn update_settings(
     db_path: Option<String>,
     auto_download: Option<bool>,
 ) -> Result<(), String> {
-    if let Some(path) = download_path {
-        // 路径必须是绝对路径且非 UNC：拒绝相对路径与网络共享，
-        // 避免把接收文件/数据库落到不可信共享目录。
-        let is_abs = std::path::Path::new(&path).is_absolute() && !path.starts_with("\\\\");
-        if !is_abs {
+    // ── 先全量校验，再依次落盘（中途失败不留半套新设置）──
+    // UNC 判定：反斜杠与正斜杠双形态都拒（//server/share 在 Windows 同样有效）。
+    let is_local_abs = |p: &str| -> bool {
+        std::path::Path::new(p).is_absolute() && !p.starts_with("\\\\") && !p.starts_with("//")
+    };
+
+    if let Some(path) = &download_path {
+        if !is_local_abs(path) {
             return Err("下载路径必须是绝对路径（不能是网络共享）".to_string());
         }
+    }
+    let port_num: Option<u16> = match &port {
+        Some(p) => {
+            let n: u16 = p.parse().map_err(|_| "Invalid port".to_string())?;
+            // 三端口布局 UI/port、mTLS/port+1、内部对等/port+2，上界 65533。
+            if !(1..=65533).contains(&n) {
+                return Err("端口必须在 1..=65533 之间".to_string());
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    let db_path_validated: Option<Option<String>> = match &db_path {
+        Some(path) if !cfg!(target_os = "android") => {
+            if path.is_empty() {
+                Some(None)
+            } else {
+                if !is_local_abs(path) {
+                    return Err("数据库路径必须是绝对路径（不能是网络共享）".to_string());
+                }
+                // 目录语义：已存在必须是目录（.db 后缀文件路径交由 resolve_db_dir 取父）
+                let pp = std::path::Path::new(path);
+                if pp.exists() && !pp.is_dir() && !path.to_ascii_lowercase().ends_with(".db") {
+                    return Err("数据库路径已存在且不是目录".to_string());
+                }
+                Some(Some(path.clone()))
+            }
+        }
+        _ => None,
+    };
+
+    // ── 落盘 ──
+    if let Some(path) = download_path {
         crate::db::update_download_path(&state.pool, path).await?;
     }
-    if let Some(ref p) = port {
-        let port_num: u16 = p.parse().map_err(|_| "Invalid port".to_string())?;
-        if port_num == 0 {
-            return Err("端口不能为 0".to_string());
-        }
+    if let Some(port_num) = port_num {
         #[cfg(target_os = "android")]
         {
             crate::db::set_port(&state.pool, port_num).await?;
@@ -443,18 +546,10 @@ pub async fn update_settings(
             crate::config_file::save_port_to_config(port_num)?;
         }
     }
-    if let Some(path) = db_path {
-        if !cfg!(target_os = "android") {
-            let mut cfg = crate::config_file::read_config();
-            if path.is_empty() {
-                cfg.db_path = None;
-            } else if !std::path::Path::new(&path).is_absolute() || path.starts_with("\\\\") {
-                return Err("数据库路径必须是绝对路径（不能是网络共享）".to_string());
-            } else {
-                cfg.db_path = Some(path);
-            }
-            crate::config_file::write_config(&cfg)?;
-        }
+    if let Some(validated) = db_path_validated {
+        let mut cfg = crate::config_file::read_config();
+        cfg.db_path = validated;
+        crate::config_file::write_config(&cfg)?;
     }
     if let Some(enabled) = auto_download {
         crate::db::set_auto_download(&state.pool, enabled).await?;
@@ -569,6 +664,9 @@ pub async fn send_message(
     content: String,
 ) -> Result<(), String> {
     println!("[Command] 收到发送消息请求: 发送给 {}", peer_id);
+    if content.chars().count() > 100_000 {
+        return Err("消息过长".to_string());
+    }
     let my_id = crate::db::get_user_id(&state.pool).await?;
     let my_name = crate::db::get_username(&state.pool).await?;
 
@@ -659,6 +757,9 @@ pub async fn get_chat_history_with_offset(
     limit: i32,
     offset: i32,
 ) -> Result<Vec<serde_json::Value>, String> {
+    // 钳制分页参数：负数 LIMIT 在 SQLite 语义为不限量，超大 limit 可把全表拉回内存。
+    let limit = limit.clamp(1, 500);
+    let offset = offset.max(0);
     crate::network::messaging::get_chat_history_with_offset(&state.pool, &peer_id, limit, offset)
         .await
 }
@@ -751,6 +852,9 @@ pub async fn send_file(
             std::fs::metadata(&actual_path).map_err(|e| format!("读取文件信息失败: {}", e))?;
         (name, metadata.len() as usize)
     };
+
+    // 部分文件提供方返回百分号编码的文件名，展示/落库前解码一次（接收端另有兜底）。
+    let file_name = crate::utils::decode_display_name(&file_name);
 
     println!("[Command] 文件: {}, 大小: {} 字节", file_name, file_size);
 
@@ -1101,6 +1205,9 @@ pub async fn save_current_theme(
     state: State<'_, DbState>,
     theme_name: String,
 ) -> Result<(), String> {
+    // 主题名净化（与 get_theme_css 同一闸门）：拒绝路径成分/保留名/超长。
+    let theme_name = crate::pathsafe::sanitize_filename(&theme_name)
+        .map_err(|e| format!("主题名非法: {}", e))?;
     // 保存当前主题到数据库
     crate::db::save_current_theme(&state.pool, theme_name.clone()).await?;
 
@@ -1372,6 +1479,12 @@ pub async fn send_file_from_fd(
             return Err("无效的文件描述符".to_string());
         }
         ensure_peer_trusted(&state.pool, &peerId).await?;
+        // fd 来源登记校验：只接受 Kotlin 分享路径登记过的 fd（防 WebView 脚本
+        // 提交进程内任意 fd 外泄/关闭）。SAF picker 走 content:// 不经此命令。
+        if !crate::android_fd::is_registered_shared_fd(fd) {
+            return Err("fd 未登记（来源不可信），已拒绝".to_string());
+        }
+        let fileName = crate::utils::decode_display_name(&fileName);
         {
             let peers = peer_state.manager.get_all_peers();
             if let Some(p) = peers.iter().find(|p| p.id == peerId) {
@@ -1638,7 +1751,34 @@ async fn resolve_shareable_target(
         ));
     }
     if raw.starts_with("content://") {
-        return Ok(raw.to_string());
+        // 只允许本应用自有 Provider 与已登记持久化授权的 URI（此前任意
+        // content:// 透传可借系统应用打开/转发本应用已授权的任意 SAF 文档）。
+        let authority = raw
+            .strip_prefix("content://")
+            .and_then(|r| r.split('/').next())
+            .unwrap_or("");
+        if authority == "com.lanchat.next.fdprovider" {
+            return Ok(raw.to_string());
+        }
+        let persisted: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM persisted_uris WHERE uri = ?)")
+                .bind(raw)
+                .fetch_one(pool)
+                .await
+                .unwrap_or(false);
+        if persisted {
+            return Ok(raw.to_string());
+        }
+        if let Some(share_state) = app.try_state::<AndroidShareState>() {
+            let known = share_state
+                .get_files()
+                .iter()
+                .any(|f| f.get("uri").and_then(|v| v.as_str()) == Some(raw));
+            if known {
+                return Ok(raw.to_string());
+            }
+        }
+        return Err("content URI 不在允许范围内（未持久化登记）".to_string());
     }
     let canon = std::fs::canonicalize(raw).map_err(|_| "文件不存在".to_string())?;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
@@ -1884,7 +2024,11 @@ pub async fn delete_messages(
         }
     }
 
-    crate::db::delete_messages_by_ids(&state.pool, msg_ids).await
+    // 分批删除（500/批）：单次 IN 查询参数过多会撞 SQLite 上限报裸错。
+    for chunk in msg_ids.chunks(500) {
+        crate::db::delete_messages_by_ids(&state.pool, chunk.to_vec()).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2027,6 +2171,14 @@ pub fn show_notification(
     body: String,
     #[allow(unused_variables)] from_id: String,
 ) {
+    // 全平台统一截断+去控制字符（Windows/macOS/Android 分支此前不截断，
+    // Linux 分支内部再截断一次无害）。
+    let title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    let body: String = body.chars().filter(|c| !c.is_control()).take(500).collect();
     #[cfg(any(windows, target_os = "macos", target_os = "android"))]
     {
         // 安全：不再调用 PowerShell（-ExecutionPolicy Bypass 会被 EDR 视为可疑行为，

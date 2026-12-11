@@ -84,9 +84,33 @@ pub fn validate_custom_peer_addr(raw: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
+/// 解码展示文件名：部分 Android 文件提供方返回百分号编码的 DISPLAY_NAME
+/// （或 URI 段名），直接展示/落库会显示成 `%E5%9C%B0...`。解码一次；
+/// 非法编码（含普通 `%`）原样保留。解码后必须再经 pathsafe 净化才能拼路径。
+pub fn decode_display_name(name: &str) -> String {
+    match urlencoding::decode(name) {
+        Ok(decoded) => decoded.into_owned(),
+        Err(_) => name.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_custom_peer_addr;
+
+    #[test]
+    fn decode_display_name_handles_encoded_and_plain() {
+        assert_eq!(
+            super::decode_display_name("%E5%9C%B0%E5%9D%80_OCR.xlsx"),
+            "地址_OCR.xlsx"
+        );
+        assert_eq!(
+            super::decode_display_name("plain-file.txt"),
+            "plain-file.txt"
+        );
+        assert_eq!(super::decode_display_name("100%.pdf"), "100%.pdf");
+        assert_eq!(super::decode_display_name("a b.txt"), "a b.txt");
+    }
 
     #[test]
     fn accepts_ipv4_ipv6_and_hostname() {

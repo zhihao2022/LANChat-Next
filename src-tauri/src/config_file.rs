@@ -109,6 +109,17 @@ pub fn save_port_to_config(port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// 端口范围钳制：三端口布局为 port / port+1 / port+2，
+/// 超过 65533 会饱和冲突导致服务静默起不来；入口统一走这里。
+pub fn sanitize_port(port: u16) -> u16 {
+    if (1..=65533).contains(&port) {
+        port
+    } else {
+        eprintln!("[Config] 端口 {} 超出可用范围，回退默认 8888", port);
+        8888
+    }
+}
+
 /// 从配置读取语言，不存在返回 None
 pub fn get_lang_from_config() -> Option<String> {
     read_config().lang

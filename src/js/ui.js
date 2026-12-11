@@ -340,8 +340,15 @@ function initChat() {
         await tauri.event.listen("saf-file-selected", async (event) => {
           const fileInfo = event.payload;
           console.log("[UI] SAF 持久化文件已选择:", fileInfo);
+          if (!fileInfo?.uri) {
+            alert("文件选择结果缺少 uri，无法发送文件");
+            return;
+          }
           if (!window.currentChatPeer) {
             alert("请先选择一个聊天对象");
+            return;
+          }
+          if (!(await ensurePeerConfirmed(window.currentChatPeer))) {
             return;
           }
           try {
@@ -397,7 +404,8 @@ async function ensurePeerConfirmed(peer) {
   try {
     info = await apiGetPeerTrust(peer.id);
   } catch (e) {
-    // 查询失败时按未确认处理，弹窗仍可尝试确认。
+    alert("查询信任状态失败: " + errText(e) + "，请检查连接后重试");
+    return false;
   }
   if (info && info.state === "trusted") return true;
   if (info && info.state === "unknown") {
@@ -425,6 +433,13 @@ async function ensurePeerConfirmed(peer) {
           resolve(true);
         } catch (e) {
           alert("确认设备失败: " + errText(e));
+          try {
+            const recheckedInfo = await apiGetPeerTrust(peer.id);
+            if (recheckedInfo && recheckedInfo.state === "trusted") {
+              resolve(true);
+              return;
+            }
+          } catch (_) {}
           resolve(false);
         }
       },
@@ -444,6 +459,7 @@ async function refreshPeerTrustBadge(peer) {
   }
   try {
     const info = await apiGetPeerTrust(peer.id);
+    if (window.currentChatPeer?.id !== peer.id) return;
     if (!info || info.state === "trusted") {
       badge.style.display = "none";
       badge.onclick = null;
@@ -457,16 +473,22 @@ async function refreshPeerTrustBadge(peer) {
           : "未确认设备（仅文本）";
     badge.textContent = label;
     badge.style.display = "inline";
-    badge.onclick = () => {
-      const fp = info.short_fingerprint || peer.id;
-      showConfirm(
-        `该设备的指纹为: ${fp}。请在对方设备的「设置」中查看其本机指纹，核对一致后再确认,确认后即可互传文件。`,
-        async () => {
-          await apiConfirmPeer(peer.id);
-          await refreshPeerTrustBadge(peer);
-        },
-      );
-    };
+    if (info.state === "unknown") {
+      badge.onclick = () => {
+        alert("尚未发现该设备：请确认双方连接同一局域网且对方已打开 LANChat，等待设备列表出现对方后重试。");
+      };
+    } else {
+      badge.onclick = () => {
+        const fp = info.short_fingerprint || peer.id;
+        showConfirm(
+          `该设备的指纹为: ${fp}。请在对方设备的「设置」中查看其本机指纹，核对一致后再确认,确认后即可互传文件。`,
+          async () => {
+            await apiConfirmPeer(peer.id);
+            await refreshPeerTrustBadge(peer);
+          },
+        );
+      };
+    }
   } catch (e) {
     badge.style.display = "none";
   }
@@ -770,7 +792,7 @@ function createFileIcon(message) {
   // 文件名
   const fileName = document.createElement("div");
   fileName.className = "file-name";
-  fileName.textContent = message.file_name || message.content;
+  fileName.textContent = message.file_name || message.content || "未命名文件";
 
   // 文件大小
   const fileSize = document.createElement("div");
@@ -1158,6 +1180,7 @@ function createMessageElement(message, isSent) {
 
   // 把当前状态存入数据集,方便轮询检测
   messageDiv.dataset.status = message.status || "sent";
+  messageDiv.dataset.fileStatus = message.file_status || "";
 
   const contentDiv = document.createElement("div");
   contentDiv.className = "message-content";
@@ -1227,6 +1250,16 @@ function createMessageElement(message, isSent) {
         }
         // 立即切换为下载中状态，记录开始时间用于速度计算
         const statusEl = fileContainer.closest(".message-file")?.nextSibling;
+        const savedStatusClass = statusEl ? statusEl.className : "";
+        const savedStatusText = statusEl ? statusEl.textContent : "";
+        const rollbackStatus = () => {
+          if (statusEl) {
+            statusEl.className = savedStatusClass;
+            statusEl.textContent = savedStatusText;
+          }
+          fileContainer.style.pointerEvents = "";
+        };
+        fileContainer.style.pointerEvents = "none";
         if (statusEl) {
           statusEl.className = "file-downloading";
           statusEl.textContent = "0 MB/s";
@@ -1252,10 +1285,13 @@ function createMessageElement(message, isSent) {
             if (!resp.ok) {
               const data = await resp.json().catch(() => ({}));
               console.error("[UI] 请求文件失败:", data.error || resp.status);
+              rollbackStatus();
+              alert("接收文件失败: " + (data.error || `HTTP ${resp.status}`));
             }
           }
         } catch (e) {
           console.error("[UI] 请求文件失败:", e);
+          rollbackStatus();
           alert("接收文件失败: " + errText(e));
         }
       });
@@ -1579,7 +1615,11 @@ function onReceiveMessage(message) {
       const chatMessages = document.getElementById("chat-messages");
       const msgEl = chatMessages?.querySelector(`[data-sender-msg-id="${cssEscape(senderMsgId)}"]`);
       if (msgEl) {
-        const statusDiv = msgEl.querySelector(".file-pending, .file-downloading, .file-uploading");
+        let statusDiv = msgEl.querySelector(".file-pending, .file-downloading, .file-uploading");
+        if (!statusDiv && newStatus && newStatus !== "sent" && newStatus !== "accepted") {
+          statusDiv = document.createElement("div");
+          msgEl.appendChild(statusDiv);
+        }
         if (newStatus === "invalid") {
           if (statusDiv) {
             statusDiv.className = "file-pending";
@@ -1827,105 +1867,151 @@ function onReceiveMessage(message) {
 }
 
 // 通过文件路径发送文件(桌面端零拷贝,直接从硬盘读取)
-async function sendFileByPath(filePath) {
-  if (!window.currentChatPeer) return;
+async function sendFileByPathInner(filePath, peer) {
+  if (!peer) return "failed";
   const tauri = window.__TAURI__;
-  if (!tauri) return;
-  // 发送前确认该对端已被信任（未确认时弹窗核对指纹；取消则不发送）。
-  if (!(await ensurePeerConfirmed(window.currentChatPeer))) return;
+  if (!tauri) return "failed";
 
   try {
     let actualPath = filePath;
     if (filePath.startsWith("file://")) {
-      actualPath = decodeURIComponent(filePath.substring(7));
+      const rawPath = filePath.substring(7);
+      try {
+        actualPath = decodeURIComponent(rawPath);
+      } catch (_) {
+        actualPath = rawPath;
+      }
+      if (/^\/[A-Za-z]:/.test(actualPath)) {
+        actualPath = actualPath.substring(1);
+      }
       console.log("[UI] 转换 URI 为路径:", actualPath);
     }
 
-    await apiSendFile(
-      window.currentChatPeer.id,
-      window.currentChatPeer.addr,
+    const result = await apiSendFile(
+      peer.id,
+      peer.addr,
       null,
       actualPath,
     );
+    if (result && result.cancelled) return "cancelled";
 
     // 纯洁地刷新
-    await loadChatHistory(window.currentChatPeer.id, true);
+    await loadChatHistory(peer.id, true);
     await scrollToBottom();
+    return "sent";
   } catch (e) {
     alert("文件发送失败: " + errText(e));
-    await loadChatHistory(window.currentChatPeer.id, true);
+    await loadChatHistory(peer.id, true);
+    return "failed";
   }
 }
 
 // 发送文件
-async function sendFile(file) {
-  if (!window.currentChatPeer) return;
-  // 发送前确认该对端已被信任（未确认时弹窗核对指纹；取消则不发送，
-  // 避免文件选择后被后端门禁静默拒绝、界面无任何反馈）。
-  if (!(await ensurePeerConfirmed(window.currentChatPeer))) return;
+async function sendFileInner(file, peer) {
+  if (!peer) return "failed";
 
   const tauri = window.__TAURI__;
 
   if (tauri) {
     if (file) {
+      let tempFilePath = null;
       try {
         const arrayBuffer = await file.arrayBuffer();
         const uint8Array = new Uint8Array(arrayBuffer);
         const tempDir = await tauri.path.tempDir();
         // 文件名只取基名（防混入路径分隔符逃出临时目录拼成子路径）。
         const safeName = file.name.split(/[\\/]/).pop() || "file";
-        const tempFilePath = await tauri.path.join(tempDir, safeName);
+        tempFilePath = await tauri.path.join(tempDir, safeName);
         await tauri.fs.writeFile(tempFilePath, uint8Array);
 
         // 调用后端命令
-        await apiSendFile(
-          window.currentChatPeer.id,
-          window.currentChatPeer.addr,
+        const result = await apiSendFile(
+          peer.id,
+          peer.addr,
           null,
           tempFilePath,
         );
+        if (result && result.cancelled) return "cancelled";
 
         // 发送完刷新数据库渲染
-        await loadChatHistory(window.currentChatPeer.id, true);
+        await loadChatHistory(peer.id, true);
         await scrollToBottom();
-
-        try {
-          await tauri.fs.remove(tempFilePath);
-        } catch (e) {}
+        return "sent";
       } catch (e) {
         alert("文件发送失败: " + errText(e));
+        await loadChatHistory(peer.id, true);
+        return "failed";
+      } finally {
+        if (tempFilePath) {
+          try {
+            await tauri.fs.remove(tempFilePath);
+          } catch (e) {}
+        }
       }
     } else {
       try {
-        await apiSendFile(
-          window.currentChatPeer.id,
-          window.currentChatPeer.addr,
+        const result = await apiSendFile(
+          peer.id,
+          peer.addr,
           null,
         );
-        await loadChatHistory(window.currentChatPeer.id, true);
+        if (result && result.cancelled) return "cancelled";
+        await loadChatHistory(peer.id, true);
         await scrollToBottom();
+        return "sent";
       } catch (e) {
         console.error("[UI] 文件发送失败:", e);
         alert("文件发送失败: " + errText(e));
+        await loadChatHistory(peer.id, true);
+        return "failed";
       }
     }
   } else {
     // Web 端
     try {
-      await apiSendFile(
-        window.currentChatPeer.id,
-        window.currentChatPeer.addr,
+      const result = await apiSendFile(
+        peer.id,
+        peer.addr,
         file,
       );
+      if (result && result.cancelled) return "cancelled";
 
       // 完成后刷新 UI
-      await loadChatHistory(window.currentChatPeer.id, true);
+      await loadChatHistory(peer.id, true);
       await scrollToBottom();
+      return "sent";
     } catch (e) {
       console.error("[UI] ✗ 文件发送失败:", e);
       alert("文件发送失败: " + errText(e));
-      await loadChatHistory(window.currentChatPeer.id, true);
+      await loadChatHistory(peer.id, true);
+      return "failed";
     }
+  }
+}
+
+let sendInProgress = false;
+
+async function sendFileByPath(filePath, peerArg) {
+  const peer = peerArg || window.currentChatPeer;
+  if (sendInProgress) return "busy";
+  sendInProgress = true;
+  try {
+    if (!(await ensurePeerConfirmed(peer))) return "cancelled";
+    return await sendFileByPathInner(filePath, peer);
+  } finally {
+    sendInProgress = false;
+  }
+}
+
+async function sendFile(file, peerArg) {
+  const peer = peerArg || window.currentChatPeer;
+  if (sendInProgress) return "busy";
+  sendInProgress = true;
+  try {
+    if (!(await ensurePeerConfirmed(peer))) return "cancelled";
+    return await sendFileInner(file, peer);
+  } finally {
+    sendInProgress = false;
   }
 }
 
@@ -2058,31 +2144,33 @@ async function downloadFile(fileId, fileName) {
     // 使用 fetch 来获取下载进度
     const response = await fetch(url);
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+      const errorText = await response.text().catch(() => "");
+      let errorMessage = errorText;
+      try {
+        const data = JSON.parse(errorText);
+        if (data && data.error) errorMessage = data.error;
+      } catch (_) {}
+      throw new Error(errorMessage || `HTTP ${response.status}`);
     }
 
-    const contentLength = response.headers.get("content-length");
-    const totalSize = parseInt(contentLength, 10);
+    let saveName = fileName;
+    const disposition = response.headers.get("content-disposition");
+    if (disposition) {
+      const match = disposition.match(/filename\*=(?:UTF-8'')?([^;]+)/i);
+      if (match) {
+        const rawName = match[1].trim().replace(/^"|"$/g, "");
+        try {
+          saveName = decodeURIComponent(rawName);
+        } catch (_) {
+          saveName = rawName;
+        }
+      }
+    }
 
     const reader = response.body.getReader();
     const chunks = [];
     let receivedLength = 0;
     const startTime = Date.now();
-    let lastLogTime = startTime;
-
-    // 更新下载速度显示
-    const updateDownloadSpeed = () => {
-      const elapsed = (Date.now() - startTime) / 1000;
-      if (elapsed > 0) {
-        const speed = receivedLength / (1024 * 1024) / elapsed;
-        const chatMessages = document.getElementById("chat-messages");
-        const msgEl = chatMessages?.querySelector(`[data-msg-id="${cssEscape(fileId)}"], [data-sender-msg-id="${cssEscape(fileId)}"]`);
-        const statusDiv = msgEl?.querySelector(".file-downloading");
-        if (statusDiv) {
-          statusDiv.textContent = Math.round(speed) + " MB/s";
-        }
-      }
-    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -2091,13 +2179,6 @@ async function downloadFile(fileId, fileName) {
 
       chunks.push(value);
       receivedLength += value.length;
-
-      // 每秒更新一次速度显示
-      const now = Date.now();
-      if (now - lastLogTime > 1000) {
-        updateDownloadSpeed();
-        lastLogTime = now;
-      }
     }
 
     // 合并所有分块
@@ -2112,7 +2193,7 @@ async function downloadFile(fileId, fileName) {
     const blob = new Blob([chunksAll]);
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = fileName;
+    a.download = saveName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2122,7 +2203,7 @@ async function downloadFile(fileId, fileName) {
     const avgSpeed = (receivedLength / (1024 * 1024)) / totalTime;
     console.log(
       "[UI] ✓ 文件下载完成:",
-      fileName,
+      saveName,
       "耗时:",
       totalTime.toFixed(2),
       "秒,平均速度:",
@@ -3014,7 +3095,8 @@ function initDragAndDrop(chatContainer) {
         // 依次发送所有文件(使用文件路径,零拷贝)
         for (const filePath of paths) {
           console.log("[UI] 发送文件:", filePath);
-          await sendFileByPath(filePath);
+          const result = await sendFileByPath(filePath);
+          if (result === "cancelled" || result === "busy") break;
         }
       }
     });
@@ -3093,7 +3175,8 @@ function initDragAndDrop(chatContainer) {
         for (let i = 0; i < files.length; i++) {
           const file = files[i];
           console.log("[UI] 拖放的文件:", file.name, file.size);
-          await sendFile(file);
+          const result = await sendFile(file);
+          if (result === "cancelled" || result === "busy") break;
         }
       } else {
         console.log("[UI] 没有检测到文件");
@@ -3164,11 +3247,25 @@ function initPasteFile() {
 
   // 监听全局粘贴事件
   document.addEventListener("paste", async (e) => {
+    const pasteTarget = e.target;
+    const isEditableTarget =
+      pasteTarget &&
+      (pasteTarget.tagName === "INPUT" ||
+        pasteTarget.tagName === "TEXTAREA" ||
+        pasteTarget.isContentEditable);
+    if (
+      isEditableTarget &&
+      !(pasteTarget.closest && pasteTarget.closest("#chat-input, .chat-input-container"))
+    ) {
+      return;
+    }
+
     // 只在聊天窗口打开时处理
     if (!window.currentChatPeer) {
       console.log("[UI] 没有打开聊天窗口,忽略粘贴");
       return;
     }
+    const peerAtPaste = window.currentChatPeer;
 
     // 桌面端:优先尝试使用 clipboard-rs 读取文件路径(零拷贝)
     if (tauri) {
@@ -3185,10 +3282,11 @@ function initPasteFile() {
           const shown = names.slice(0, 5).join("、");
           const suffix = names.length > 5 ? ` 等共 ${names.length} 个文件` : "";
           showConfirm(
-            `即将向 ${window.currentChatPeer.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
+            `即将向 ${peerAtPaste.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
             async () => {
               for (const filePath of filePaths) {
-                await sendFileByPath(filePath);
+                const result = await sendFileByPath(filePath, peerAtPaste);
+                if (result === "cancelled" || result === "busy") break;
               }
             },
           );
@@ -3233,10 +3331,11 @@ function initPasteFile() {
     const shown = names.slice(0, 5).join("、");
     const suffix = names.length > 5 ? ` 等共 ${names.length} 个文件` : "";
     showConfirm(
-      `即将向 ${window.currentChatPeer.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
+      `即将向 ${peerAtPaste.name} 发送文件: ${shown}${suffix}。确定发送吗?`,
       async () => {
         for (const file of files) {
-          await sendFile(file);
+          const result = await sendFile(file, peerAtPaste);
+          if (result === "cancelled" || result === "busy") break;
         }
       },
     );
@@ -3633,15 +3732,17 @@ function showConfirm(message, onOk, onCancel) {
 
   document.body.appendChild(overlay);
 
-  // 取消:直接移除 DOM（并通知调用方，等待型调用据此结束）
-  document.getElementById("confirm-cancel").onclick = () => {
+  // 取消:直接移除 DOM（并通知调用方，等待型调用据此结束）。
+  // 必须用局部引用绑定：嵌套弹窗时两个弹窗按钮 id 相同，
+  // getElementById 只会命中第一个，手写查找曾导致内层弹窗按钮无 handler 而死锁。
+  cancelBtn.onclick = () => {
     overlay.remove();
     if (onCancel) onCancel();
   };
 
   // 确定:拦截处理状态,并执行传入的 onOk 回调
-  document.getElementById("confirm-ok").onclick = async () => {
-    const btn = document.getElementById("confirm-ok");
+  okBtn.onclick = async () => {
+    const btn = okBtn;
     btn.disabled = true;
     btn.textContent = "处理中...";
     try {

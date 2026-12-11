@@ -21,10 +21,110 @@ type FdCacheEntry = (RawFd, String, u64); // (raw_fd, file_name, file_size)
 #[cfg(target_os = "android")]
 const FD_CACHE_MAX: usize = 30;
 
+/// FD 缓存：HashMap 存条目，VecDeque 记插入序（FIFO 淘汰替换原任意淘汰）。
 #[cfg(target_os = "android")]
-fn fd_cache() -> &'static Mutex<HashMap<i64, FdCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<i64, FdCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct FdCache {
+    map: HashMap<i64, FdCacheEntry>,
+    order: std::collections::VecDeque<i64>,
+}
+
+#[cfg(target_os = "android")]
+impl FdCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// 插入并返回被淘汰/被替换的旧 fd（调用方在锁外关闭）。
+    fn insert(&mut self, msg_id: i64, entry: FdCacheEntry) -> Vec<RawFd> {
+        let mut evicted = Vec::new();
+        if let Some((old_fd, _, _)) = self.map.remove(&msg_id) {
+            evicted.push(old_fd);
+            // 从序队列摘掉旧位置，避免重复入队后淘汰误杀刚插入的新条目
+            self.order.retain(|&id| id != msg_id);
+        }
+        while self.map.len() >= FD_CACHE_MAX {
+            match self.order.pop_front() {
+                Some(old_id) => {
+                    if let Some((old_fd, _, _)) = self.map.remove(&old_id) {
+                        evicted.push(old_fd);
+                    }
+                }
+                None => break,
+            }
+        }
+        self.order.push_back(msg_id);
+        self.map.insert(msg_id, entry);
+        evicted
+    }
+}
+
+#[cfg(target_os = "android")]
+fn fd_cache() -> &'static Mutex<FdCache> {
+    static CACHE: OnceLock<Mutex<FdCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FdCache::new()))
+}
+
+/// 进程内共享 FD 登记表（Kotlin 分享路径在打开 fd 后登记，命令层只接受表内 fd）。
+#[cfg(target_os = "android")]
+fn shared_fds() -> &'static Mutex<std::collections::HashSet<i32>> {
+    static REGISTRY: OnceLock<Mutex<std::collections::HashSet<i32>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "android")]
+pub fn register_shared_fd(fd: i32) {
+    if let Ok(mut g) = shared_fds().lock() {
+        g.insert(fd);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn is_registered_shared_fd(fd: i32) -> bool {
+    shared_fds()
+        .lock()
+        .map(|g| g.contains(&fd))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+pub fn unregister_shared_fd(fd: i32) {
+    if let Ok(mut g) = shared_fds().lock() {
+        g.remove(&fd);
+    }
+}
+
+/// JNI 导出：供 ShareActivity 在 openFileDescriptor 成功后登记 fd。
+/// 函数名必须严格匹配 Kotlin: com_lanchat_next_ShareActivity_nativeRegisterSharedFd
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_lanchat_next_ShareActivity_nativeRegisterSharedFd(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    fd: jni::sys::jint,
+) {
+    register_shared_fd(fd);
+}
+
+/// JNI 导出：供 ShareActivity 在覆盖/放弃旧分享文件时注销 fd 登记。
+/// 必须严格匹配 Kotlin: com_lanchat_next_ShareActivity_nativeUnregisterSharedFd
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_lanchat_next_ShareActivity_nativeUnregisterSharedFd(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    fd: jni::sys::jint,
+) {
+    unregister_shared_fd(fd);
+}
+
+/// 以独立打开文件描述（新偏移）打开同一文件，避免 dup 共享偏移串扰。
+/// 非普通文件（管道等）返回 None，由调用方回退 try_clone。
+#[cfg(target_os = "android")]
+fn open_fd_independent(raw_fd: RawFd) -> Option<std::fs::File> {
+    std::fs::File::open(format!("/proc/self/fd/{raw_fd}")).ok()
 }
 
 /// 缓存一个 FD 供后续使用（auto_download OFF 场景）。
@@ -32,30 +132,15 @@ fn fd_cache() -> &'static Mutex<HashMap<i64, FdCacheEntry>> {
 /// 超过 FD_CACHE_MAX 则 FIFO 淘汰最老的。
 #[cfg(target_os = "android")]
 pub fn cache_fd_for_msg(msg_id: i64, fd: RawFd, name: String, size: u64) {
-    let mut cache = fd_cache().lock().unwrap();
-
-    // FIFO: 超出上限则淘汰最老的
-    while cache.len() >= FD_CACHE_MAX {
-        // HashMap 的迭代顺序是未定义的，但 remove 第一个 entry 是快速清理
-        // 近似 FIFO：取任意一条清理（实践中谁先被 iterate 到就清谁）
-        let oldest = cache.keys().next().copied();
-        if let Some(old_id) = oldest {
-            if let Some((old_fd, _, _)) = cache.remove(&old_id) {
-                // 关闭 FD 释放内核资源
-                unsafe { std::fs::File::from_raw_fd(old_fd) };
-            }
-        } else {
-            break;
-        }
+    // FIFO 淘汰最老条目；同 msg_id 覆盖时关闭旧 fd（此前直接 insert 覆盖泄漏旧 fd）。
+    let evicted = {
+        let mut cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert(msg_id, (fd, name, size))
+    };
+    for old_fd in evicted {
+        unsafe { std::fs::File::from_raw_fd(old_fd) };
     }
-
-    cache.insert(msg_id, (fd, name, size));
-    println!(
-        "[AndroidFD] FD 已缓存: msg_id={}, fd={} (cache_size={})",
-        msg_id,
-        fd,
-        cache.len()
-    );
+    println!("[AndroidFD] FD 已缓存: msg_id={}, fd={}", msg_id, fd);
 }
 
 /// 从 FD 缓存中克隆一个文件对象（通过 try_clone / dup 系统调用），
@@ -63,41 +148,35 @@ pub fn cache_fd_for_msg(msg_id: i64, fd: RawFd, name: String, size: u64) {
 /// 返回 (tokio::fs::File, file_name, file_size)。
 #[cfg(target_os = "android")]
 pub fn duplicate_cached_file(msg_id: i64) -> Option<(tokio::fs::File, String, u64)> {
-    use std::io::Seek;
     use std::mem::ManuallyDrop;
     use std::os::unix::io::FromRawFd;
 
-    let cache = fd_cache().lock().unwrap();
-    if let Some((raw_fd, name, size)) = cache.get(&msg_id) {
-        // ManuallyDrop 包裹：借用原始 FD 包装为 File，但绝不 close 它
-        let mut original = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(*raw_fd) });
-
-        // 重置游标到起点（共享游标，每次克隆前必须 seek）
-        if let Err(e) = original.seek(std::io::SeekFrom::Start(0)) {
-            eprintln!("[AndroidFD] 警告: seek(0) 失败: {}", e);
+    // 持锁直到独立打开/dup 完成：解锁后淘汰/删除路径可能 close 该 fd，
+    // fd 号被内核复用时 lock 外按号 open/clone 会命中无关文件（TOCTOU）。
+    let cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (raw_fd, name, size) = match cache.map.get(&msg_id) {
+        Some((fd, n, s)) => (*fd, n.clone(), *s),
+        None => {
+            eprintln!("[AndroidFD] FD 缓存未命中: msg_id={}", msg_id);
+            return None;
         }
-
-        // try_clone → 底层 fcntl(F_DUPFD_CLOEXEC)，纯内存复制 FD，绕过路径权限检查
-        match original.try_clone() {
-            Ok(cloned) => {
-                println!(
-                    "[AndroidFD] FD 克隆成功 (try_clone): msg_id={}, raw_fd={}",
-                    msg_id, raw_fd
-                );
-                Some((tokio::fs::File::from_std(cloned), name.clone(), *size))
-            }
-            Err(e) => {
-                eprintln!(
-                    "[AndroidFD] FD try_clone 失败: msg_id={}, err={}",
-                    msg_id, e
-                );
-                None
-            }
+    };
+    // 优先独立打开（新文件描述/新偏移）：dup 与原 fd 共享偏移，克隆后任一
+    // 消费者 seek 都会串扰其他在读流（媒体预览/下载/分享并发时损坏）。
+    if let Some(f) = open_fd_independent(raw_fd) {
+        return Some((tokio::fs::File::from_std(f), name, size));
+    }
+    // 回退 dup（管道等非普通文件无法独立打开；偏移共享风险在该类来源下不可避免）
+    let mut original = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+    match original.try_clone() {
+        Ok(cloned) => Some((tokio::fs::File::from_std(cloned), name, size)),
+        Err(e) => {
+            eprintln!(
+                "[AndroidFD] FD try_clone 失败: msg_id={}, err={}",
+                msg_id, e
+            );
+            None
         }
-        // original 离开作用域时不会被 drop（ManuallyDrop 保护），缓存中的 raw_fd 依然有效
-    } else {
-        eprintln!("[AndroidFD] FD 缓存未命中: msg_id={}", msg_id);
-        None
     }
 }
 
@@ -105,8 +184,11 @@ pub fn duplicate_cached_file(msg_id: i64) -> Option<(tokio::fs::File, String, u6
 /// 在消息删除或传输终结时调用。
 #[cfg(target_os = "android")]
 pub fn remove_cached_fd(msg_id: i64) {
-    let mut cache = fd_cache().lock().unwrap();
-    if let Some((fd, _, _)) = cache.remove(&msg_id) {
+    let mut cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((fd, _, _)) = cache.map.remove(&msg_id) {
+        // 同步摘除序队列条目，保持 order 与 map 键集合一致（否则残留过期 id
+        // 使队列随删/插次数单调增长，淘汰时还要逐个跳过）
+        cache.order.retain(|&id| id != msg_id);
         // drop File → 自动 close(fd)
         unsafe { std::fs::File::from_raw_fd(fd) };
         println!("[AndroidFD] FD 已移除并关闭: msg_id={}, fd={}", msg_id, fd);
@@ -115,7 +197,11 @@ pub fn remove_cached_fd(msg_id: i64) {
 
 #[cfg(target_os = "android")]
 pub fn cached_fd_count() -> usize {
-    fd_cache().lock().unwrap().len()
+    fd_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map
+        .len()
 }
 
 /// 从 FD 缓存中克隆一个原始 FD（用于跨进程分享）。
@@ -123,44 +209,37 @@ pub fn cached_fd_count() -> usize {
 /// 返回的 RawFd 所有权转移给调用者，调用者负责关闭。
 #[cfg(target_os = "android")]
 pub fn clone_fd_for_ipc(msg_id: i64) -> Option<RawFd> {
-    use std::io::Seek;
     use std::mem::ManuallyDrop;
     use std::os::unix::io::{FromRawFd, IntoRawFd};
 
-    let cache = fd_cache().lock().unwrap();
-    if let Some((raw_fd, _, _)) = cache.get(&msg_id) {
-        let mut original = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(*raw_fd) });
-        if let Err(e) = original.seek(std::io::SeekFrom::Start(0)) {
-            eprintln!("[AndroidFD] 警告: seek(0) 失败: {}", e);
+    // 持锁直到独立打开/dup 完成（同 duplicate_cached_file 的 TOCTOU 说明）
+    let cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let raw_fd = match cache.map.get(&msg_id) {
+        Some((fd, _, _)) => *fd,
+        None => return None,
+    };
+    // 优先独立打开（独立偏移），回退 dup（见 duplicate_cached_file 说明）。
+    if let Some(f) = open_fd_independent(raw_fd) {
+        return Some(f.into_raw_fd());
+    }
+    let original = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(raw_fd) });
+    match original.try_clone() {
+        Ok(cloned) => Some(cloned.into_raw_fd()),
+        Err(e) => {
+            eprintln!(
+                "[AndroidFD] 跨进程分享 FD 克隆失败: msg_id={}, err={}",
+                msg_id, e
+            );
+            None
         }
-        match original.try_clone() {
-            Ok(cloned) => {
-                let fd = cloned.into_raw_fd();
-                println!(
-                    "[AndroidFD] 跨进程分享 FD 克隆成功: msg_id={}, fd={}",
-                    msg_id, fd
-                );
-                Some(fd)
-            }
-            Err(e) => {
-                eprintln!(
-                    "[AndroidFD] 跨进程分享 FD try_clone 失败: msg_id={}, err={}",
-                    msg_id, e
-                );
-                None
-            }
-        }
-    } else {
-        eprintln!("[AndroidFD] 跨进程分享 FD 缓存未命中: msg_id={}", msg_id);
-        None
     }
 }
 
 /// 从 FD 缓存中获取文件名（用于构造带文件名的分享 URI）。
 #[cfg(target_os = "android")]
 pub fn get_cached_file_name(msg_id: i64) -> Option<String> {
-    let cache = fd_cache().lock().unwrap();
-    cache.get(&msg_id).map(|(_, name, _)| name.clone())
+    let cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.map.get(&msg_id).map(|(_, name, _)| name.clone())
 }
 
 /// JNI 导出：供 FdContentProvider 调用，获取克隆的 FD
@@ -188,8 +267,8 @@ pub extern "system" fn Java_com_lanchat_next_FdContentProvider_nativeGetFileSize
     _class: jni::objects::JClass,
     msg_id: jni::sys::jlong,
 ) -> jni::sys::jlong {
-    let cache = fd_cache().lock().unwrap();
-    if let Some((_, _, size)) = cache.get(&(msg_id as i64)) {
+    let cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, size)) = cache.map.get(&(msg_id as i64)) {
         *size as jni::sys::jlong
     } else {
         -1
@@ -211,8 +290,12 @@ pub extern "system" fn Java_com_lanchat_next_FdContentProvider_nativeGetFileName
 }
 #[cfg(target_os = "android")]
 pub fn clear_all_cached_fds() {
-    let mut cache = fd_cache().lock().unwrap();
-    for (_msg_id, (fd, _, _)) in cache.drain() {
+    let fds: Vec<RawFd> = {
+        let mut cache = fd_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.order.clear();
+        cache.map.drain().map(|(_, (fd, _, _))| fd).collect()
+    };
+    for fd in fds {
         unsafe { std::fs::File::from_raw_fd(fd) };
     }
     println!("[AndroidFD] 全部 FD 缓存已清理");
@@ -240,6 +323,8 @@ impl AndroidFile {
         }
         println!("[AndroidFD] 从 FD 创建文件对象: fd={}", fd);
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        // 已接管所有权：从登记表摘除（一次性消费，防同一 fd 被二次使用）
+        unregister_shared_fd(fd);
         Ok(AndroidFile { file })
     }
 
@@ -326,8 +411,11 @@ impl AndroidFile {
             return Err(format!("openFileDescriptor 返回 null: {}", uri));
         }
 
-        let fd = env
-            .call_method(pfd, "detachFd", "()I", &[])
+        let detach_result = env.call_method(pfd, "detachFd", "()I", &[]);
+        if let Some(msg) = take_pending_exception(&mut env, "detachFd") {
+            return Err(msg);
+        }
+        let fd = detach_result
             .map_err(|e| format!("无法分离文件描述符: {}", e))?
             .i()
             .map_err(|e| format!("无法转换为整数: {}", e))?;
@@ -403,80 +491,94 @@ impl AndroidFile {
             return Err("ContentResolver.query 返回 null".to_string());
         }
 
-        let has_row = env
-            .call_method(&cursor, "moveToFirst", "()Z", &[])
-            .map_err(|e| format!("moveToFirst 失败: {}", e))?
-            .z()
-            .map_err(|e| format!("转换失败: {}", e))?;
-
-        if !has_row {
-            let _ = env.call_method(&cursor, "close", "()V", &[]);
-            return Err("Cursor 为空，无法获取文件信息".to_string());
-        }
-
-        let display_name_col = {
-            let col_name = env
-                .new_string("_display_name")
-                .map_err(|e| format!("创建字符串失败: {}", e))?;
-            env.call_method(
-                &cursor,
-                "getColumnIndex",
-                "(Ljava/lang/String;)I",
-                &[JValue::Object(&JObject::from(col_name))],
-            )
-            .map_err(|e| format!("getColumnIndex 失败: {}", e))?
-            .i()
-            .map_err(|e| format!("转换失败: {}", e))?
-        };
-
-        let size_col = {
-            let col_name = env
-                .new_string("_size")
-                .map_err(|e| format!("创建字符串失败: {}", e))?;
-            env.call_method(
-                &cursor,
-                "getColumnIndex",
-                "(Ljava/lang/String;)I",
-                &[JValue::Object(&JObject::from(col_name))],
-            )
-            .map_err(|e| format!("getColumnIndex 失败: {}", e))?
-            .i()
-            .map_err(|e| format!("转换失败: {}", e))?
-        };
-
-        let file_name = if display_name_col >= 0 {
-            let name_obj = env
-                .call_method(
-                    &cursor,
-                    "getString",
-                    "(I)Ljava/lang/String;",
-                    &[JValue::Int(display_name_col)],
-                )
-                .map_err(|e| format!("getString 失败: {}", e))?
-                .l()
+        // 闭包承载查询主体：无论成功失败都走到下方的 close + 清异常收尾
+        // （此前任一 `?` 提前返回都会泄漏 Cursor 并残留 pending exception）。
+        let query_result = (|env: &mut jni::JNIEnv| -> Result<(String, u64), String> {
+            let has_row = env
+                .call_method(&cursor, "moveToFirst", "()Z", &[])
+                .map_err(|e| format!("moveToFirst 失败: {}", e))?
+                .z()
                 .map_err(|e| format!("转换失败: {}", e))?;
 
-            if name_obj.is_null() {
-                String::new()
-            } else {
-                let jstr = unsafe { jni::objects::JString::from_raw(name_obj.into_raw()) };
-                env.get_string(&jstr).map(|s| s.into()).unwrap_or_default()
+            if !has_row {
+                return Err("Cursor 为空，无法获取文件信息".to_string());
             }
-        } else {
-            String::new()
-        };
 
-        let file_size = if size_col >= 0 {
-            env.call_method(&cursor, "getLong", "(I)J", &[JValue::Int(size_col)])
-                .map_err(|e| format!("getLong 失败: {}", e))?
-                .j()
-                .map_err(|e| format!("转换失败: {}", e))
-                .unwrap_or(0) as u64
-        } else {
-            0u64
-        };
+            let display_name_col = {
+                let col_name = env
+                    .new_string("_display_name")
+                    .map_err(|e| format!("创建字符串失败: {}", e))?;
+                env.call_method(
+                    &cursor,
+                    "getColumnIndex",
+                    "(Ljava/lang/String;)I",
+                    &[JValue::Object(&JObject::from(col_name))],
+                )
+                .map_err(|e| format!("getColumnIndex 失败: {}", e))?
+                .i()
+                .map_err(|e| format!("转换失败: {}", e))?
+            };
 
+            let size_col = {
+                let col_name = env
+                    .new_string("_size")
+                    .map_err(|e| format!("创建字符串失败: {}", e))?;
+                env.call_method(
+                    &cursor,
+                    "getColumnIndex",
+                    "(Ljava/lang/String;)I",
+                    &[JValue::Object(&JObject::from(col_name))],
+                )
+                .map_err(|e| format!("getColumnIndex 失败: {}", e))?
+                .i()
+                .map_err(|e| format!("转换失败: {}", e))?
+            };
+
+            let file_name = if display_name_col >= 0 {
+                let name_obj = env
+                    .call_method(
+                        &cursor,
+                        "getString",
+                        "(I)Ljava/lang/String;",
+                        &[JValue::Int(display_name_col)],
+                    )
+                    .map_err(|e| format!("getString 失败: {}", e))?
+                    .l()
+                    .map_err(|e| format!("转换失败: {}", e))?;
+
+                if name_obj.is_null() {
+                    String::new()
+                } else {
+                    let jstr = unsafe { jni::objects::JString::from_raw(name_obj.into_raw()) };
+                    env.get_string(&jstr).map(|s| s.into()).unwrap_or_default()
+                }
+            } else {
+                String::new()
+            };
+
+            let file_size = if size_col >= 0 {
+                let raw: i64 = env
+                    .call_method(&cursor, "getLong", "(I)J", &[JValue::Int(size_col)])
+                    .map_err(|e| format!("getLong 失败: {}", e))?
+                    .j()
+                    .map_err(|e| format!("转换失败: {}", e))?;
+                // SIZE 未知时为 -1：钳为 0（按流式发送以实际读到字节为准），
+                // 禁止 -1i64 as u64 变 u64::MAX 继续毒化分块计算。
+                u64::try_from(raw).unwrap_or(0)
+            } else {
+                0u64
+            };
+
+            Ok((file_name, file_size))
+        })(&mut env);
+
+        // 闭包内任一 JNI 失败都可能留 pending exception；先清掉再调 close()
+        //（带 pending exception 调 JNI 方法可能被 ART 判死），close 自身的
+        // 异常再清一次。
+        let _ = take_pending_exception(&mut env, "query_content_uri_info 收尾前");
         let _ = env.call_method(&cursor, "close", "()V", &[]);
+        let _ = take_pending_exception(&mut env, "query_content_uri_info 收尾");
+        let (file_name, file_size) = query_result?;
 
         println!(
             "[AndroidFD] 查询结果: 文件名={}, 大小={}",
@@ -497,6 +599,7 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        let _ = take_pending_exception(&mut env, "get_api_level 入口");
 
         let sdk_int = env
             .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
@@ -511,6 +614,7 @@ impl AndroidFile {
     /// 持久化 content URI 的读取权限。
     /// 调用 ContentResolver.takePersistableUriPermission(uri, FLAG_GRANT_READ_URI_PERMISSION)
     pub fn take_persistable_uri_permission(uri: &str) -> Result<(), String> {
+        // 入口清理在 attach 后完成（见下方 take_pending_exception 调用）
         use jni::objects::{JObject, JValue};
         use jni::JavaVM;
 
@@ -520,6 +624,7 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        let _ = take_pending_exception(&mut env, "take_persistable 入口");
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
 
         let content_resolver = env
@@ -583,6 +688,7 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        let _ = take_pending_exception(&mut env, "persistable_uri 入口");
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
 
         let content_resolver = env
@@ -645,6 +751,7 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        let _ = take_pending_exception(&mut env, "get_persisted_uri_count 入口");
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
 
         let content_resolver = env
@@ -809,15 +916,28 @@ pub extern "system" fn Java_com_lanchat_next_MainActivity_nativeRegisterActivity
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "system" fn Java_com_lanchat_next_MainActivity_nativeUnregisterActivity(
-    _env: jni::JNIEnv,
-    _activity: jni::objects::JObject,
+    mut env: jni::JNIEnv,
+    activity: jni::objects::JObject,
 ) {
+    // 只注销自己那一份：旋转后新实例已注册时，旧实例 onDestroy 迟到不得摘掉新引用。
     let old = match activity_ref().lock() {
-        Ok(mut guard) => guard.take(),
+        Ok(mut guard) => {
+            let is_self = match guard.as_ref() {
+                Some(cur) => env.is_same_object(cur.as_obj(), &activity).unwrap_or(false),
+                None => false,
+            };
+            if is_self {
+                guard.take()
+            } else {
+                None
+            }
+        }
         Err(_) => None,
     };
-    drop(old);
-    println!("[AndroidFD] MainActivity 已注销");
+    if old.is_some() {
+        drop(old);
+        println!("[AndroidFD] MainActivity 已注销");
+    }
 }
 
 /// JNI 导出：供 Kotlin 在选完文件并提取持久化权限后回调

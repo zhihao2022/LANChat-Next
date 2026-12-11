@@ -19,6 +19,13 @@
 - **验证状态（用户确认，不重复测试）**：Windows ARM64 真机安装及运行正常；Android ARM64 真机运行正常；Windows ↔ Android 完整通信由维护者完成验证。本地门禁：`cargo fmt --check` 干净、clippy(desktop) `-D warnings` 干净、`cargo test --features web` **123 passed**（新增 pin fail-closed/过期证书/签名 DID/Trusted 门禁/地址校验等回归）；desktop 全量测试以 CI（ubuntu）为准（本机 desktop 测试二进制有既有 DLL 入口点问题）。Release 门禁链：audit + rust-tests + Windows 双架构 + Android 签名 APK + 模拟器冒烟全绿后自动发布 v0.2.0-beta.4 Pre-release。
 - **残余风险（已评估接受）**：Android FD 来源无登记表（Kotlin 直接注入 fd 全局变量，完全防伪造需原生侧注册改造；现已加 fd≥3 守卫，威胁需 WebView 脚本执行，本轮无可达 XSS 链）；内部对等端口对本机进程的广播订阅（文件端点已由签名头关闭，WS 订阅对纯本机连接保留）；Windows 身份文件依赖 `%APPDATA%` 默认 ACL（自定义共享目录请勿存放）；UI 面 Host 白名单已加，但回环自动下发 Cookie 的设计对同机进程仍开放（单用户本机模型）。详见最终报告。
 
+### 2026-12-11 beta.7 发送路径完整性补齐（四子智能体审查+本地实测）
+
+- **用户真机再测发现**：手机端上传被接收端以 `sha256_required` 拒绝（截图为证），电脑端发送的文件一直「待上线」且收不到手机文件（实为手机发送根本没成功）。根因分两层：① beta.6 只修了 Web 发送路径（`upload_to_receiver` 带 sha），桌面/移动命令发送路径（`upload_file_internal`）从不声明 sha256，被 beta.4 起的接收端强制校验拒绝；② 同名文件在两端显示百分号编码（部分 Android 供应方返回编码名，发送/接收两侧均未解码）。
+- **经四路独立审查（桌面 Rust／Android Kotlin+JNI／前端链路／后端改动复检）逐项核实后修复**：发送三路径统一增量哈希+最后一块声明+空文件单块（接收端同步放行 0 字节收尾）、尺寸不变量（读量钳声明剩余、EOF 后强制 offset==file_size）、失败同步清理（新建记录删、pre_saved 置失败终态，替代 spawn 异步删与多处 `?` 留幽灵）、补发路径补 sha256/发送者绑定/独立读错与 EOF、逐条即时标记+失败标记、per-peer 在途互斥、在线周期重试、信任门禁、接收端 offered/失败终态可见；前端嵌套确认弹窗死锁（改局部引用）、错误透传全量收敛 errText、发送锁与返回码、粘贴守卫与接收人捕获、失败回滚、轮询纳入 file_status、状态条动态创建、对话框取消静默、下载错误体与真实文件名；Android JNI 异常清理与 Cursor 关闭、独立偏移打开 /proc/self/fd、FIFO 淘汰、fd 登记表与命令层校验、ShareActivity 抗恶意 Intent、SAF 空名守卫、已接收文件 FileProvider 根补齐；桌面启动/托盘降级、端口钳制、设置校验先行与 UNC 双形态拒绝、参数钳制。复检代理另修 8 处（重试探测 offset 同步、pre_saved 失败终态、标记成功才置位、fd 克隆 TOCTOU 持锁、Cursor 收尾顺序、chunked trailer EOF、空文件接收端回归测试）。
+- **验证**：本地双实例端到端复跑通过（150MB 三分块 SHA 一致；对端换端口后探针采纳新址再传通）；fmt/clippy(desktop) 干净、web 测试 130 passed、node --check 三 JS 文件通过。桌面/Android GUI 的命令发送路径本机无法点测（无 GUI 双机环境），以编译 + 与已实测 Web 路径同一接收端契约验证为准，最终真机确认仍以用户复测为准。
+- 升版 `0.2.0-beta.7`（Android versionCode 6，与 beta.4–6 同签名可覆盖升级）。
+
 ### 2026-12-11 beta.4 传输回归深度修复（beta.6，本地双实例实测）
 
 - **用户实测 beta.5 仍发送失败**（`error sending request for url (https://…/api/upload)`，错误链已可读）。按用户要求在本地起两个 `lanchat-web` 实例端到端复现，定位三处 beta.4 引入/暴露的传输缺陷：

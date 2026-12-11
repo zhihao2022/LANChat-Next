@@ -54,9 +54,10 @@ async fn main() {
     let _ = lanchat::identity::set_global(identity.clone());
 
     // Step 4: 若 --port 没传，读配置文件取 port
-    let port: u16 = args
-        .port
-        .unwrap_or_else(|| lanchat::config_file::get_port_from_config().unwrap_or(8888));
+    let port: u16 = lanchat::config_file::sanitize_port(
+        args.port
+            .unwrap_or_else(|| lanchat::config_file::get_port_from_config().unwrap_or(8888)),
+    );
 
     // 创建全局用户管理器
     let peer_manager = Arc::new(PeerManager::new());

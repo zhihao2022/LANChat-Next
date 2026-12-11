@@ -1,6 +1,6 @@
 # LANChat-Next
 
-LANChat-Next is a local-area-network (LAN) chat and file-transfer application with no registration and no central server: devices on the same network discover each other automatically and communicate directly. This is version `0.2.0-beta.6` (application ID `com.lanchat.next`), an independent release forked from [cap153/LANChat](https://github.com/cap153/LANChat).
+LANChat-Next is a local-area-network (LAN) chat and file-transfer application with no registration and no central server: devices on the same network discover each other automatically and communicate directly. This is version `0.2.0-beta.7` (application ID `com.lanchat.next`), an independent release forked from [cap153/LANChat](https://github.com/cap153/LANChat).
 
 > Beta pre-release — please read [Known Limitations](#known-limitations) before use.
 
@@ -18,13 +18,13 @@ Peer-to-peer transport encryption is provided by TLS. This is not an audited or 
 ## Supported Platforms and Downloads
 
 Download only from the official GitHub Releases page:
-<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.6>
+<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.7>
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Windows x64 | `LANChat-Next_0.2.0-beta.6_x64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
-| Windows ARM64 | `LANChat-Next_0.2.0-beta.6_arm64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
-| Android ARM64 | `LANChat-Next_0.2.0-beta.6_arm64.apk` | Signed with the project release key; package name `com.lanchat.next` (uninstall beta.1–beta.3 first) |
+| Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
+| Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
+| Android ARM64 | `LANChat-Next_0.2.0-beta.7_arm64.apk` | Signed with the project release key; package name `com.lanchat.next` (uninstall beta.1–beta.3 first) |
 | Standalone Web server | `lanchat-web` (Axum) | Runs on a server or headless host, accessed from a browser; see the browser limitation below |
 | Linux desktop | Build scripts and configuration retained | Not a release target for this version |
 
@@ -33,13 +33,13 @@ Download only from the official GitHub Releases page:
 1. Download the artifact for your platform from the official Releases page (link above), then check its SHA-256 against `SHA256SUMS.txt`:
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.6_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.7_x64-setup.exe
    ```
 
 2. Install it. On Windows, run the NSIS installer and choose "More info" → "Run anyway" when SmartScreen warns. On Android, install the APK with:
 
    ```bash
-   adb install LANChat-Next_0.2.0-beta.6_arm64.apk
+   adb install LANChat-Next_0.2.0-beta.7_arm64.apk
    ```
 
    You can also copy the APK to the phone and open it there, allowing installation from unknown sources.

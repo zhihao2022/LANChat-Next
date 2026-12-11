@@ -104,6 +104,7 @@ pub fn run() {
             commands::share_file_to_other_app,
             commands::open_file_in_android,
             commands::get_media_token,
+            commands::read_clipboard_files,
             commands::delete_messages,
             commands::clear_chat_history,
             commands::request_file,
@@ -162,11 +163,15 @@ pub fn run() {
                 // S5：设置进程级身份单例，供 WS 认证帧构造使用。
                 let _ = crate::identity::set_global(identity.clone());
 
-                // 读端口：Android 端走数据库，其他平台走配置文件
+                // 读端口：Android 端走数据库，其他平台走配置文件（统一钳制到三端口安全范围）
                 #[cfg(target_os = "android")]
-                let port: u16 = crate::db::get_port(&pool).await.unwrap_or(8888);
+                let port: u16 = crate::config_file::sanitize_port(
+                    crate::db::get_port(&pool).await.unwrap_or(8888),
+                );
                 #[cfg(not(target_os = "android"))]
-                let port: u16 = crate::config_file::get_port_from_config().unwrap_or(8888);
+                let port: u16 = crate::config_file::sanitize_port(
+                    crate::config_file::get_port_from_config().unwrap_or(8888),
+                );
                 println!("[Lib] 服务端口: {}", port);
 
                 handle.manage(db::DbState { pool: pool.clone() });

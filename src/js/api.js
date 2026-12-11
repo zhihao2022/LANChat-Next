@@ -14,7 +14,15 @@ function cssEscape(value) {
 function errText(e) {
   if (!e) return "未知错误";
   if (typeof e === "string") return e;
-  return e.message || String(e);
+  if (e.message) return e.message;
+  if (e.error) return typeof e.error === "string" ? e.error : JSON.stringify(e.error);
+  try {
+    const s = JSON.stringify(e);
+    if (s && s !== "{}") return s;
+  } catch (_) {
+    // 循环引用等不可序列化对象走 String 兜底
+  }
+  return String(e);
 }
 
 async function apiGetMyName() {
@@ -80,7 +88,11 @@ async function apiGetPeerTrust(peerId) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ peer_id: peerId }),
   });
-  return await resp.json();
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `查询设备信任状态失败: HTTP ${resp.status}`);
+  }
+  return data;
 }
 
 // 用户比对指纹后确认信任该设备（tofu/revoked → trusted）
@@ -335,8 +347,9 @@ async function apiGetChatHistory(peerId, limit = 10, offset = 0) {
         return await tauri.core.invoke("get_chat_history", { peerId });
       }
     } catch (e) {
+      // 失败必须抛出：返回 [] 会被 loadChatHistory 当成「无消息」清屏（误导为记录丢失）
       console.error("[JS-API] 获取历史消息失败:", e);
-      return [];
+      throw new Error("获取历史消息失败: " + errText(e));
     }
   } else {
     // Web 端
@@ -347,22 +360,20 @@ async function apiGetChatHistory(peerId, limit = 10, offset = 0) {
       const resp = await fetch(url);
 
       if (!resp.ok) {
-        console.error("[JS-API] HTTP 错误:", resp.status, resp.statusText);
-        return [];
+        throw new Error(`获取历史消息失败: HTTP ${resp.status}`);
       }
 
       const text = await resp.text();
 
       if (!text) {
-        console.warn("[JS-API] 响应为空");
-        return [];
+        throw new Error("获取历史消息失败: 响应为空");
       }
 
       const data = JSON.parse(text);
       return data.messages || [];
     } catch (e) {
       console.error("[JS-API] 获取历史消息失败:", e);
-      return [];
+      throw new Error("获取历史消息失败: " + errText(e));
     }
   }
 }
@@ -443,7 +454,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
         });
 
         if (!selected) {
-          throw new Error("未选择文件");
+          return { cancelled: true };
         }
 
         selectedPath = Array.isArray(selected) ? selected[0] : selected;
@@ -697,7 +708,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
       };
     } catch (e) {
       console.error("[JS-API] 文件上传失败:", e);
-      throw new Error("上传失败: " + e.message);
+      throw new Error("上传失败: " + errText(e));
     }
   }
 }

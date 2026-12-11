@@ -632,6 +632,7 @@ pub async fn start_listening(
     let nonces = Arc::new(ReplayCache::new());
     let mut ticker = tokio::time::interval(HEARTBEAT_PERIOD);
     ticker.tick().await; // 消费 interval 的第一次立即触发
+    let mut tick_count: u64 = 0;
     println!("[discovery] 正在端口 {} 监听邻居（v2 签名心跳）...", port);
 
     loop {
@@ -678,6 +679,7 @@ pub async fn start_listening(
                 .await;
             }
             _ = ticker.tick() => {
+                tick_count += 1;
                 // 周期清理过期 nonce 条目（此前仅在缓存满时惰性清理）。
                 nonces.prune(heartbeat::now_secs());
                 let offline_ids = peer_manager.tick_heartbeats(HEARTBEAT_OFFLINE_TIMEOUT);
@@ -696,6 +698,29 @@ pub async fn start_listening(
                     }
                     peer_manager.remove_peer(&id);
                     println!("[discovery] peer 超时离线并从内存移除: {}", id);
+                }
+                // 在线停滞补发重试：补发只在重连边沿触发时，对端保持在线而
+                // 补发失败（握手/投递失败）后永远不再重试。约每 60 秒对在线
+                // 对端再扫一轮 pending（在途互斥防重入）。
+                if tick_count.is_multiple_of(30) {
+                    for peer in peer_manager.get_all_peers() {
+                        if peer.is_offline || peer.addr.is_empty() {
+                            continue;
+                        }
+                        let pool_c = pool.clone();
+                        let pid = peer.id.clone();
+                        let paddr = peer.addr.clone();
+                        #[cfg(feature = "desktop")]
+                        let app_c = app.clone();
+                        #[cfg(not(feature = "desktop"))]
+                        let app_c: Option<()> = None;
+                        tokio::spawn(async move {
+                            let _ = crate::network::messaging::resend_pending_messages(
+                                &pool_c, &pid, &paddr, app_c,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
         }

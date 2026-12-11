@@ -74,7 +74,7 @@ pub async fn send_text_message(
         content,
         timestamp: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs(),
     };
 
@@ -181,8 +181,10 @@ async fn resend_file_background(
     file_name: &str,
     file_path: &str,
     file_size: i64,
+    sender_msg_id: i64,
 ) -> Result<(), String> {
     println!("[Messaging] 正在后台补发文件: {}", file_name);
+    use sha2::Digest as _;
 
     // 区分 Android content URI 和普通文件路径
     #[cfg(target_os = "android")]
@@ -216,39 +218,70 @@ async fn resend_file_background(
     let client = crate::tls::https_client_for(peer_addr)?;
 
     let upload_url = crate::tls::https_url(peer_addr, "/api/upload");
-    let chunk_size = 50 * 1024 * 1024;
-    let total_chunks = (file_size + chunk_size - 1) / chunk_size;
-    let mut offset = 0;
-    let mut chunk_index = 0;
+    let chunk_size = 50 * 1024 * 1024usize;
+    // DB 声明大小仅作分块规划；实际以读到的字节为准（见循环内的不变量校验）。
+    let declared_size = if file_size < 0 {
+        0usize
+    } else {
+        file_size as usize
+    };
+    let total_chunks = if declared_size == 0 {
+        1
+    } else {
+        declared_size.div_ceil(chunk_size)
+    };
+    let mut offset: usize = 0;
+    let mut chunk_index: usize = 0;
+    let mut hasher = sha2::Sha256::new();
 
     loop {
-        let mut buf = vec![0u8; chunk_size as usize];
-        let mut bytes_read = 0;
-        while bytes_read < chunk_size as usize {
+        if declared_size > 0 && offset >= declared_size {
+            break;
+        }
+        let want = if declared_size == 0 {
+            0
+        } else {
+            std::cmp::min(chunk_size, declared_size - offset)
+        };
+        let mut buf = vec![0u8; want];
+        let mut bytes_read = 0usize;
+        while bytes_read < want {
             use tokio::io::AsyncReadExt;
-            let n = file.read(&mut buf[bytes_read..]).await.unwrap_or(0);
+            let n = file
+                .read(&mut buf[bytes_read..])
+                .await
+                .map_err(|e| format!("读取待补发文件失败: {e}"))?;
             if n == 0 {
                 break;
             }
             bytes_read += n;
         }
-        if bytes_read == 0 {
-            break;
+        if bytes_read == 0 && declared_size > 0 {
+            return Err("文件在补发期间被截断或删除".to_string());
         }
         buf.truncate(bytes_read);
+        hasher.update(&buf);
+        let is_last = offset + bytes_read >= declared_size;
 
-        let form = reqwest::multipart::Form::new()
+        let mut form = reqwest::multipart::Form::new()
             .text("peer_id", my_id.to_string())
             .text("file_name", file_name.to_string())
-            .text("file_size", file_size.to_string())
+            .text("file_size", declared_size.to_string())
             .text("chunk_index", chunk_index.to_string())
             .text("chunk_total", total_chunks.to_string())
-            .part(
-                "chunk",
-                reqwest::multipart::Part::bytes(buf)
-                    .mime_str("application/octet-stream")
-                    .unwrap(),
+            .text("sender_msg_id", sender_msg_id.to_string());
+        if is_last {
+            form = form.text(
+                "sha256",
+                data_encoding::HEXLOWER.encode(&hasher.clone().finalize()),
             );
+        }
+        let form = form.part(
+            "chunk",
+            reqwest::multipart::Part::bytes(buf)
+                .mime_str("application/octet-stream")
+                .map_err(|e| format!("设置 MIME 类型失败: {e}"))?,
+        );
 
         let resp = client
             .post(&upload_url)
@@ -260,22 +293,57 @@ async fn resend_file_background(
             return Err(format!("HTTP Error: {}", resp.status()));
         }
 
-        offset += bytes_read as i64;
+        offset += bytes_read;
         chunk_index += 1;
-        if chunk_index % 5 == 0 {
+        if chunk_index.is_multiple_of(5) {
             println!(
                 "[Messaging] 文件 {} 补发中: {}/{} MB",
                 file_name,
                 offset / (1024 * 1024),
-                file_size / (1024 * 1024)
+                declared_size / (1024 * 1024)
             );
         }
+        if is_last {
+            break;
+        }
+    }
+    if offset != declared_size {
+        return Err(format!(
+            "补发字节数不符: 已发 {offset} / 声明 {declared_size}"
+        ));
     }
     Ok(())
 }
 
 // 补发挂起的消息给上线的用户
 pub async fn resend_pending_messages(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    peer_id: &str,
+    peer_addr: &str,
+    #[allow(unused_variables)] app: Option<AppHandle>,
+) -> Result<(), String> {
+    // per-peer 在途互斥：重连边沿与周期重试可能并发触发同一队列，
+    // 无互斥会重复发送、甚至两路同时写同一接收端临时文件。
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static RESEND_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let inflight = RESEND_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    {
+        let Ok(mut g) = inflight.lock() else {
+            return Ok(());
+        };
+        if !g.insert(peer_id.to_string()) {
+            return Ok(());
+        }
+    }
+    let r = resend_pending_messages_inner(pool, peer_id, peer_addr, app).await;
+    if let Ok(mut g) = inflight.lock() {
+        g.remove(peer_id);
+    }
+    r
+}
+
+async fn resend_pending_messages_inner(
     pool: &sqlx::Pool<sqlx::Sqlite>,
     peer_id: &str,
     peer_addr: &str,
@@ -295,11 +363,18 @@ pub async fn resend_pending_messages(
     );
     let my_id = crate::db::get_user_id(pool).await?;
 
+    // 文件补发门禁：对端须仍为 Trusted（撤销后不再投递 offer/直传；
+    // 文本补发不受影响）。查询失败按未信任处理（文件标失败可见）。
+    let peer_trusted = matches!(
+        crate::trust::get(pool, peer_id).await,
+        Ok(Some(rec)) if rec.trust_state.allows_file_transfer()
+    );
+
     match send_handshake(peer_addr, my_id.clone(), "ready_to_receive").await {
         Ok(_) => {
             println!("[UDP] ✓ 握手请求已发送");
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-            let mut msg_ids_to_mark = Vec::new();
+            let mut any_marked = false;
 
             for (msg_id, content, msg_type, _timestamp, file_path, file_size) in pending_messages {
                 if msg_type == "text" {
@@ -314,7 +389,13 @@ pub async fn resend_pending_messages(
                     {
                         Ok(_) => {
                             println!("[UDP] ✓ 文本消息 {} 补发成功", msg_id);
-                            msg_ids_to_mark.push(msg_id);
+                            match crate::db::mark_message_as_sent(pool, msg_id).await {
+                                Ok(()) => any_marked = true,
+                                Err(e) => eprintln!(
+                                    "[UDP] ✗ 文本消息 {} 标记已发送失败，保持 pending 待下轮重试: {}",
+                                    msg_id, e
+                                ),
+                            }
                         }
                         Err(e) => {
                             eprintln!("[UDP] ✗ 文本消息 {} 补发失败: {}", msg_id, e);
@@ -322,16 +403,27 @@ pub async fn resend_pending_messages(
                     }
                     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 } else if msg_type == "file" {
+                    if !peer_trusted {
+                        eprintln!("[UDP] 文件消息 {} 未确认信任，跳过补发并标记失败", msg_id);
+                        let _ = crate::db::mark_message_failed(pool, msg_id).await;
+                        continue;
+                    }
                     match (file_path.as_ref(), file_size) {
                         (Some(path), Some(size)) if !path.trim().is_empty() => {
                             // 检查接收端 auto_download 设置（S6：mTLS）
                             let auto_dl_url =
                                 crate::tls::https_url(peer_addr, "/api/auto_download");
-                            let auto_enabled = match crate::tls::https_client_for(peer_addr)?
-                                .get(&auto_dl_url)
-                                .send()
-                                .await
-                            {
+                            let probe_client = match crate::tls::https_client_for(peer_addr) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    eprintln!(
+                                        "[UDP] ✗ 文件消息 {} mTLS 客户端构造失败，保留挂起: {}",
+                                        msg_id, e
+                                    );
+                                    continue;
+                                }
+                            };
+                            let auto_enabled = match probe_client.get(&auto_dl_url).send().await {
                                 Ok(resp) => {
                                     if let Ok(data) = resp.json::<serde_json::Value>().await {
                                         data.get("enabled")
@@ -347,13 +439,19 @@ pub async fn resend_pending_messages(
                             if auto_enabled {
                                 // 自动下载开启 → 直接上传（原行为）
                                 match resend_file_background(
-                                    &my_id, peer_addr, &content, path, size,
+                                    &my_id, peer_addr, &content, path, size, msg_id,
                                 )
                                 .await
                                 {
                                     Ok(_) => {
                                         println!("[UDP] ✓ 文件消息 {} 补发成功", msg_id);
-                                        msg_ids_to_mark.push(msg_id);
+                                        match crate::db::mark_message_as_sent(pool, msg_id).await {
+                                            Ok(()) => any_marked = true,
+                                            Err(e) => eprintln!(
+                                                "[UDP] ✗ 文件消息 {} 标记已发送失败，保持 pending 待下轮重试: {}",
+                                                msg_id, e
+                                            ),
+                                        }
                                     }
                                     Err(e) => {
                                         eprintln!("[UDP] ✗ 文件消息 {} 补发失败: {}", msg_id, e);
@@ -375,35 +473,54 @@ pub async fn resend_pending_messages(
                                 {
                                     use futures_util::SinkExt;
                                     use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+                                    let mut offer_sent = false;
                                     if let Some(identity) = crate::identity::global() {
                                         if let Ok(auth) = crate::auth::build_ws_auth(identity) {
-                                            let _ = ws_stream
+                                            offer_sent = ws_stream
                                                 .send(WsMessage::Text(auth.to_string()))
-                                                .await;
+                                                .await
+                                                .is_ok();
                                         }
                                     }
-                                    let _ =
-                                        ws_stream.send(WsMessage::Text(offer.to_string())).await;
-                                    let _ = ws_stream.close(None).await;
-                                    // 更新发送端 status 为 offering，前端显示「等待对方接收」
-                                    let _ = crate::db::update_file_status_by_id(
-                                        pool, msg_id, "offering",
-                                    )
-                                    .await;
-                                    #[cfg(feature = "desktop")]
-                                    if let Some(ref app_handle) = app {
-                                        let update = serde_json::json!({
-                                            "msg_type": "file_status_update",
-                                            "sender_msg_id": msg_id,
-                                            "file_status": "offering",
-                                        });
-                                        let _ = app_handle.emit("new-message", update);
+                                    if offer_sent {
+                                        offer_sent = ws_stream
+                                            .send(WsMessage::Text(offer.to_string()))
+                                            .await
+                                            .is_ok();
                                     }
-                                    println!(
-                                        "[UDP] ✓ 文件消息 {} 已发出 file_offer，等待手动接收",
-                                        msg_id
-                                    );
-                                    msg_ids_to_mark.push(msg_id);
+                                    let _ = ws_stream.close(None).await;
+                                    if offer_sent {
+                                        // 更新发送端 status 为 offering，前端显示「等待对方接收」
+                                        let _ = crate::db::update_file_status_by_id(
+                                            pool, msg_id, "offering",
+                                        )
+                                        .await;
+                                        #[cfg(feature = "desktop")]
+                                        if let Some(ref app_handle) = app {
+                                            let update = serde_json::json!({
+                                                "msg_type": "file_status_update",
+                                                "sender_msg_id": msg_id,
+                                                "file_status": "offering",
+                                            });
+                                            let _ = app_handle.emit("new-message", update);
+                                        }
+                                        println!(
+                                            "[UDP] ✓ 文件消息 {} 已发出 file_offer，等待手动接收",
+                                            msg_id
+                                        );
+                                        match crate::db::mark_message_as_sent(pool, msg_id).await {
+                                            Ok(()) => any_marked = true,
+                                            Err(e) => eprintln!(
+                                                "[UDP] ✗ 文件消息 {} 标记已发送失败，保持 pending 待下轮重试: {}",
+                                                msg_id, e
+                                            ),
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "[UDP] ✗ 文件消息 {} file_offer 发送失败，保留挂起",
+                                            msg_id
+                                        );
+                                    }
                                 } else {
                                     eprintln!(
                                         "[UDP] ✗ 文件消息 {} file_offer 发送失败（无法连接 WS）",
@@ -430,35 +547,51 @@ pub async fn resend_pending_messages(
                                 {
                                     use futures_util::SinkExt;
                                     use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+                                    let mut offer_sent = false;
                                     if let Some(identity) = crate::identity::global() {
                                         if let Ok(auth) = crate::auth::build_ws_auth(identity) {
-                                            let _ = ws_stream
+                                            offer_sent = ws_stream
                                                 .send(WsMessage::Text(auth.to_string()))
-                                                .await;
+                                                .await
+                                                .is_ok();
                                         }
                                     }
-                                    let _ =
-                                        ws_stream.send(WsMessage::Text(offer.to_string())).await;
-                                    let _ = ws_stream.close(None).await;
-                                    // 更新发送端 status 为 offering，前端显示「等待对方接收」
-                                    let _ = crate::db::update_file_status_by_id(
-                                        pool, msg_id, "offering",
-                                    )
-                                    .await;
-                                    #[cfg(feature = "desktop")]
-                                    if let Some(ref app_handle) = app {
-                                        let update = serde_json::json!({
-                                            "msg_type": "file_status_update",
-                                            "sender_msg_id": msg_id,
-                                            "file_status": "offering",
-                                        });
-                                        let _ = app_handle.emit("new-message", update);
+                                    if offer_sent {
+                                        offer_sent = ws_stream
+                                            .send(WsMessage::Text(offer.to_string()))
+                                            .await
+                                            .is_ok();
                                     }
-                                    println!(
+                                    let _ = ws_stream.close(None).await;
+                                    if offer_sent {
+                                        // 更新发送端 status 为 offering，前端显示「等待对方接收」
+                                        let _ = crate::db::update_file_status_by_id(
+                                            pool, msg_id, "offering",
+                                        )
+                                        .await;
+                                        #[cfg(feature = "desktop")]
+                                        if let Some(ref app_handle) = app {
+                                            let update = serde_json::json!({
+                                                "msg_type": "file_status_update",
+                                                "sender_msg_id": msg_id,
+                                                "file_status": "offering",
+                                            });
+                                            let _ = app_handle.emit("new-message", update);
+                                        }
+                                        println!(
                                         "[UDP] ✓ Web端文件消息 {} 已发出 file_offer，等待手动接收",
                                         msg_id
                                     );
-                                    msg_ids_to_mark.push(msg_id);
+                                        match crate::db::mark_message_as_sent(pool, msg_id).await {
+                                            Ok(()) => any_marked = true,
+                                            Err(e) => eprintln!(
+                                                "[UDP] ✗ Web端文件消息 {} 标记已发送失败，保持 pending 待下轮重试: {}",
+                                                msg_id, e
+                                            ),
+                                        }
+                                    } else {
+                                        eprintln!("[UDP] ✗ Web端文件消息 {} file_offer 发送失败，保留挂起", msg_id);
+                                    }
                                 } else {
                                     eprintln!(
                                         "[UDP] ✗ Web端文件消息 {} file_offer 发送失败（无法连接 WS），保留挂起状态",
@@ -466,17 +599,17 @@ pub async fn resend_pending_messages(
                                     );
                                 }
                             } else {
-                                // 既无路径也无大小 → 数据异常，移出挂起队列避免死循环
-                                eprintln!("[UDP] ⚠ 跳过无法补发的文件消息 {}: 路径缺失且无文件大小(数据异常)。将其移出挂起队列。", msg_id);
-                                msg_ids_to_mark.push(msg_id);
+                                // 既无路径也无大小 → 数据异常：标记失败并对用户可见，
+                                // 不再伪装成已发送（此前会静默移出队列）。
+                                eprintln!("[UDP] ⚠ 无法补发的文件消息 {}: 路径缺失且无文件大小(数据异常)，标记失败。", msg_id);
+                                let _ = crate::db::mark_message_failed(pool, msg_id).await;
                             }
                         }
                     }
                 }
             }
 
-            if !msg_ids_to_mark.is_empty() {
-                crate::db::mark_messages_as_sent(pool, msg_ids_to_mark).await?;
+            if any_marked {
                 #[cfg(feature = "desktop")]
                 if let Some(app_handle) = app {
                     let _ = app_handle.emit("messages-resent", peer_id.to_string());

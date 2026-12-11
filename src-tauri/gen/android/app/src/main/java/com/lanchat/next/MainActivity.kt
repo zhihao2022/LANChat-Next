@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.widget.Toast
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
@@ -33,7 +34,6 @@ class MainActivity : TauriActivity() {
     private external fun nativeRegisterActivity()
     private external fun nativeUnregisterActivity()
 
-    private var pendingSharedFiles: List<SharedFileInfo>? = null
     private var webView: WebView? = null
     private var shareReceiver: BroadcastReceiver? = null
     private var lastNotificationFromId: String? = null
@@ -46,13 +46,6 @@ class MainActivity : TauriActivity() {
             handleSafSelectedFile(uri)
         }
     }
-
-    data class SharedFileInfo(
-        val uri: Uri,
-        val fileName: String,
-        val fileSize: Long,
-        val mimeType: String?
-    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -110,8 +103,9 @@ class MainActivity : TauriActivity() {
                 if (cursor.moveToFirst()) {
                     val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
                     val sizeIndex = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
-                    if (nameIndex >= 0) fileName = cursor.getString(nameIndex)
-                    if (sizeIndex >= 0) fileSize = cursor.getLong(sizeIndex)
+                    val n = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    if (!n.isNullOrBlank()) fileName = n
+                    if (sizeIndex >= 0) fileSize = cursor.getLong(sizeIndex).coerceAtLeast(0)
                 }
             }
 
@@ -121,6 +115,8 @@ class MainActivity : TauriActivity() {
         } catch (e: Exception) {
             println("[MainActivity] SAF 文件选择持久化失败: ${e.message}")
             e.printStackTrace()
+            // 静默失败会让用户以为「点了没反应」：明确提示可重试
+            Toast.makeText(this, "文件选择失败，请重试", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -171,14 +167,21 @@ class MainActivity : TauriActivity() {
         }
         val jsonString = jsonArray.toString()
         
-        injectDataIntoWebView(jsonString, 0)
+        injectDataIntoWebView(jsonString, 0, files.map { it.fd })
     }
 
     // 智能重试空投机制
-    private fun injectDataIntoWebView(jsonString: String, attempt: Int) {
+    // pendingFds：本次分享的全部 fd，仅供「重试耗尽放弃」时注销并关闭防泄漏；
+    // 注入成功后 fd 所有权移交前端/Rust 命令层，此处禁止关闭。
+    private fun injectDataIntoWebView(jsonString: String, attempt: Int, pendingFds: List<Int> = emptyList()) {
         val maxAttempts = 20 // 允许重试20次（10秒），彻底防住冷启动慢的问题
         if (attempt >= maxAttempts) {
             println("[MainActivity] 放弃注入分享数据，重试次数过多")
+            pendingFds.forEach { fd ->
+                if (fd >= 0) {
+                    ShareActivity.closeSharedFdQuietly(fd)
+                }
+            }
             return
         }
 
@@ -212,13 +215,13 @@ class MainActivity : TauriActivity() {
                         ShareDataHolder.sharedFiles = null 
                     } else {
                         println("[MainActivity] 前端 window 未就绪，500ms 后重试...")
-                        window.decorView.postDelayed({ injectDataIntoWebView(jsonString, attempt + 1) }, 500)
+                        window.decorView.postDelayed({ injectDataIntoWebView(jsonString, attempt + 1, pendingFds) }, 500)
                     }
                 }
             }
         } else {
             println("[MainActivity] 找不到 WebView，500ms 后重试...")
-            window.decorView.postDelayed({ injectDataIntoWebView(jsonString, attempt + 1) }, 500)
+            window.decorView.postDelayed({ injectDataIntoWebView(jsonString, attempt + 1, pendingFds) }, 500)
         }
     }
 

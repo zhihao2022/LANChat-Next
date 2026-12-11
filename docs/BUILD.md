@@ -203,7 +203,7 @@ cargo test
 
 ```powershell
 # Windows
-Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.6_arm64-setup.exe
+Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.7_arm64-setup.exe
 ```
 
 ```bash

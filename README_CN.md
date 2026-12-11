@@ -1,6 +1,6 @@
 # LANChat-Next
 
-LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无需注册、无中心服务器：同一网络中的设备会自动发现彼此并直接通信。当前版本为 `0.2.0-beta.6`（应用标识 `com.lanchat.next`），是基于 [cap153/LANChat](https://github.com/cap153/LANChat) 的独立发行版。
+LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无需注册、无中心服务器：同一网络中的设备会自动发现彼此并直接通信。当前版本为 `0.2.0-beta.7`（应用标识 `com.lanchat.next`），是基于 [cap153/LANChat](https://github.com/cap153/LANChat) 的独立发行版。
 
 > Beta 预发布版本：使用前请先阅读「已知限制」。
 
@@ -18,13 +18,13 @@ LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无�
 ## 支持平台与下载
 
 请只从官方 GitHub Releases 页面下载：
-<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.6>
+<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.7>
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows x64 | `LANChat-Next_0.2.0-beta.6_x64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
-| Windows ARM64 | `LANChat-Next_0.2.0-beta.6_arm64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
-| Android ARM64 | `LANChat-Next_0.2.0-beta.6_arm64.apk` | 使用轮换后的发布密钥签名，包名 `com.lanchat.next`（请先卸载 beta.1–beta.3） |
+| Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Android ARM64 | `LANChat-Next_0.2.0-beta.7_arm64.apk` | 使用轮换后的发布密钥签名，包名 `com.lanchat.next`（请先卸载 beta.1–beta.3） |
 | 独立 Web 服务端 | `lanchat-web`（Axum） | 可运行于服务器或无图形界面主机，通过浏览器访问；见下方浏览器限制 |
 | Linux 桌面 | 保留构建脚本与配置 | 本版本不作为发布目标 |
 
@@ -33,13 +33,13 @@ LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无�
 1. 从上述官方 Releases 页面下载对应平台的产物，并用 `SHA256SUMS.txt` 校验 SHA-256：
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.6_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.7_x64-setup.exe
    ```
 
 2. 安装。Windows 上运行 NSIS 安装包，SmartScreen 提示时选择「更多信息」→「仍要运行」。Android 上使用以下命令安装 APK：
 
    ```bash
-   adb install LANChat-Next_0.2.0-beta.6_arm64.apk
+   adb install LANChat-Next_0.2.0-beta.7_arm64.apk
    ```
 
    也可以把 APK 复制到手机后点击安装（需允许安装未知来源应用）。

@@ -4,4 +4,7 @@
   <cache-path name="my_cache_images" path="." />
   <external-files-path name="external_files" path="." />
   <files-path name="internal_files" path="." />
+  <!-- 默认下载目录在公共存储 Download/LANChat：已接收文件的打开/分享需要此根
+       （仍 per-URI 授权、provider 未导出）。 -->
+  <external-path name="download_lanchat" path="Download/LANChat/" />
 </paths>

@@ -84,7 +84,16 @@ class FdContentProvider : ContentProvider() {
     }
 
     override fun getType(uri: Uri): String? {
-        val fileName = uri.lastPathSegment ?: return "*/*"
+        // 优先用 Rust 缓存中的真实文件名取扩展名（与 query() 一致）；
+        // 调用方 URI 段名不可信，仅作兜底。真实名取不到（缓存已失效为空串）才退回段名。
+        val msgId = uri.pathSegments.firstOrNull()?.toLongOrNull()
+        val realName = try {
+            msgId?.let { nativeGetFileName(it) }
+        } catch (t: Throwable) {
+            null
+        }
+        val fileName = realName?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment ?: return "*/*"
         val ext = fileName.substringAfterLast('.', "")
         if (ext.isEmpty()) return "*/*"
         return MimeTypeMap.getSingleton()

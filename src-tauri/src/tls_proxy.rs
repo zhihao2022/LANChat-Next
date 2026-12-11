@@ -445,7 +445,9 @@ where
                             .await
                             .map_err(|e| format!("读取 trailer 失败: {e}"))?;
                         if m == 0 {
-                            break;
+                            // trailer 未以空行结束即 EOF = 畸形截断响应，不能按
+                            // 完整 chunked body 放行给下一条 keep-alive 请求
+                            return Err("chunked trailer 未结束即 EOF".to_string());
                         }
                         writer
                             .write_all(&t)

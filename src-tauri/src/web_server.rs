@@ -122,6 +122,23 @@ pub async fn start_server(
         println!("[S8] 启动清理完成：删除 {} 个 *.downloading 残留", stale);
     }
 
+    // Android fd: 记录的 FD 只存在于进程内存，重启后必然失效：
+    // 把遗留的 fd: 在途记录置失败终态，避免永久 pending + 补发永远未命中。
+    let fd_stale = sqlx::query(
+        "UPDATE messages SET file_status = 'invalid', status = 'failed' \
+         WHERE file_path LIKE 'fd:%' AND file_status IN ('pending', 'uploading', 'offering')",
+    )
+    .execute(&pool)
+    .await
+    .map(|r| r.rows_affected())
+    .unwrap_or(0);
+    if fd_stale > 0 {
+        println!(
+            "[S8] 启动清理完成：{} 条重启后失效的 fd: 记录已标记失败",
+            fd_stale
+        );
+    }
+
     // 进程内 DID 签名密钥：每次启动随机生成，不落盘、不出进程。
     let internal_did_key: [u8; 32] = {
         use rand::RngCore;
@@ -996,7 +1013,7 @@ async fn start_send_http(
             #[cfg(feature = "desktop")]
             let app_clone = state.app_handle.clone();
             tokio::spawn(async move {
-                upload_to_receiver(
+                let upload_res = upload_to_receiver(
                     &pool,
                     &receiver_addr,
                     &fname,
@@ -1008,13 +1025,20 @@ async fn start_send_http(
                     app_clone.clone(),
                 )
                 .await;
+                let final_status = match &upload_res {
+                    Ok(()) => "sent",
+                    Err(e) => {
+                        eprintln!("[手动下载] 上传失败: {}", e);
+                        "invalid"
+                    }
+                };
                 // 上传完成 → 更新发送端 DB 状态
-                let _ = crate::db::update_file_status_by_id(&pool, sm_id, "sent").await;
+                let _ = crate::db::update_file_status_by_id(&pool, sm_id, final_status).await;
                 // 通知发送端前端更新 UI
                 let update = serde_json::json!({
                     "msg_type": "file_status_update",
                     "sender_msg_id": sm_id,
-                    "file_status": "sent",
+                    "file_status": final_status,
                 });
                 let _ = ws_tx.send(update.to_string());
                 #[cfg(feature = "desktop")]
@@ -1053,7 +1077,7 @@ async fn upload_to_receiver(
     file: tokio::fs::File,
     _sender_msg_id: i64,
     #[cfg(feature = "desktop")] _app: Option<tauri::AppHandle>,
-) {
+) -> Result<(), String> {
     // 获取自己的 ID
     let my_id = crate::db::get_user_id(_pool).await.unwrap_or_default();
 
@@ -1064,7 +1088,7 @@ async fn upload_to_receiver(
     // 分块上传到接收端。固定 50MB：必须小于接收端请求体上限（64MiB），
     // 否则大分块会被限流层截断（连接中途关闭 → 发送失败）。
     let chunk_size = 50 * 1024 * 1024;
-    let total_chunks = file_size.div_ceil(chunk_size);
+    let total_chunks = std::cmp::max(1, file_size.div_ceil(chunk_size));
 
     let mut reader = tokio::io::BufReader::new(file);
     let mut offset: usize = 0;
@@ -1074,7 +1098,7 @@ async fn upload_to_receiver(
         Ok(c) => c,
         Err(e) => {
             eprintln!("[File] mTLS 客户端创建失败: {}", e);
-            return;
+            return Err(e);
         }
     };
     let upload_url = crate::tls::https_url(&peer_addr, "/api/upload");
@@ -1089,11 +1113,17 @@ async fn upload_to_receiver(
             let n = match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(_) => break,
+                // 预扫描读错必须报错（此前吞错后按 EOF 继续，会把截断内容当完整文件发出）
+                Err(e) => return Err(format!("预扫描读取文件失败: {e}")),
             };
             hasher.update(&buf[..n]);
         }
-        let _ = tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(0)).await;
+        // seek 失败（不可 seek 的管道型 fd）必须中止：从 EOF 处续读只会发出空内容
+        if let Err(e) =
+            tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(0)).await
+        {
+            return Err(format!("定位文件失败（来源不可 seek）: {e}"));
+        }
         data_encoding::HEXLOWER.encode(&hasher.finalize())
     };
 
@@ -1114,18 +1144,57 @@ async fn upload_to_receiver(
             let received = body.get("received").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             if received > 0 && received < file_size {
                 offset = received;
-                let _ = tokio::io::AsyncSeekExt::seek(
+                if let Err(e) = tokio::io::AsyncSeekExt::seek(
                     &mut reader,
                     std::io::SeekFrom::Start(received as u64),
                 )
-                .await;
+                .await
+                {
+                    return Err(format!("断点续传定位失败: {e}"));
+                }
                 println!("[S8] 断点续传: 从 {} 字节处继续", received);
             }
         }
     }
 
     eprintln!("[S8] resume 探测完成, offset={}", offset);
+
+    // 空文件：单块零字节 + 空文件 SHA-256（接收端按声明收尾建空文件）。
+    // 此前循环入口 offset>=file_size 直接退出、什么都不发却由调用方标已发送。
+    if file_size == 0 {
+        use sha2::Digest as _;
+        let empty_sha = data_encoding::HEXLOWER.encode(&sha2::Sha256::new().finalize());
+        let form = reqwest::multipart::Form::new()
+            .text("peer_id", my_id.clone())
+            .text("file_name", file_name.clone())
+            .text("file_size", "0")
+            .text("chunk_index", "0")
+            .text("chunk_total", "1")
+            .text("sender_msg_id", _sender_msg_id.to_string())
+            .text("sha256", empty_sha)
+            .text("resume", "true")
+            .text("offset", "0")
+            .part(
+                "chunk",
+                reqwest::multipart::Part::bytes(Vec::<u8>::new())
+                    .mime_str("application/octet-stream")
+                    .map_err(|e| format!("设置 MIME 类型失败: {e}"))?,
+            );
+        let resp = client
+            .post(&upload_url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("空文件发送失败: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("空文件发送被拒: HTTP {}", resp.status()));
+        }
+        println!("[WebServer] ✓ 空文件已发送: {}", file_name);
+        return Ok(());
+    }
+
     let mut retries = 0usize;
+    let mut server_complete = false;
     'upload: loop {
         if offset >= file_size {
             break;
@@ -1208,11 +1277,14 @@ async fn upload_to_receiver(
                     }
                     Err(_) => offset = chunk_start + bytes_read,
                 }
-                let _ = tokio::io::AsyncSeekExt::seek(
+                if let Err(e) = tokio::io::AsyncSeekExt::seek(
                     &mut reader,
                     std::io::SeekFrom::Start(offset as u64),
                 )
-                .await;
+                .await
+                {
+                    return Err(format!("分块后定位失败: {e}"));
+                }
                 true
             }
             Ok(resp) => {
@@ -1228,7 +1300,7 @@ async fn upload_to_receiver(
                             let received = received as usize;
                             if received >= file_size {
                                 offset = file_size;
-                                retries = usize::MAX; // 服务端已确认完整，下一轮直接退出
+                                server_complete = true; // 服务端已确认完整，失败分支据此直接退出（替代 retries=MAX 溢出技巧）
                             } else if received > chunk_start {
                                 offset = received;
                             }
@@ -1250,6 +1322,9 @@ async fn upload_to_receiver(
         if sent {
             retries = 0;
         } else {
+            if server_complete {
+                break 'upload;
+            }
             retries += 1;
             if retries > 5 {
                 eprintln!("[S8] 上传重试次数耗尽，放弃: {}", file_name);
@@ -1269,6 +1344,9 @@ async fn upload_to_receiver(
                     if let Some(received) = body.get("received").and_then(|v| v.as_u64()) {
                         let received = received as usize;
                         if received >= file_size {
+                            // 服务端已收全：同步 offset 到声明大小，否则下方
+                            // offset==file_size 不变量会把这次已完成上传误判失败
+                            offset = file_size;
                             break 'upload;
                         }
                         if received > offset {
@@ -1277,9 +1355,12 @@ async fn upload_to_receiver(
                     }
                 }
             }
-            let _ =
+            if let Err(e) =
                 tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(offset as u64))
-                    .await;
+                    .await
+            {
+                return Err(format!("重试定位失败: {e}"));
+            }
             continue 'upload;
         }
 
@@ -1302,7 +1383,14 @@ async fn upload_to_receiver(
         }
     }
 
+    if offset != file_size {
+        return Err(format!(
+            "上传未完成: 已发送 {offset} / 声明 {file_size} 字节（重试耗尽或提前 EOF）"
+        ));
+    }
+
     println!("[WebServer] ✓ 文件上传完成: {}", file_name);
+    Ok(())
 }
 
 // ── 接收端通过本地服务器发送 file_request（POST /api/request_file） ──
@@ -1815,10 +1903,12 @@ async fn handle_websocket(
                         }
                     } else if msg_type == "file_offer" {
                         // ── 收到文件邀请 ──
-                        let file_name = val
-                            .get("file_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
+                        let file_name = crate::utils::decode_display_name(
+                            val.get("file_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown"),
+                        );
+                        let file_name = file_name.as_str();
                         let file_size = val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
                         let from_id = val.get("from_id").and_then(|v| v.as_str()).unwrap_or("");
                         let sender_msg_id = val
@@ -2036,7 +2126,7 @@ async fn handle_websocket(
                                                 let app_clone = state.app_handle.clone();
                                                 let fname2 = fname.clone();
                                                 tokio::spawn(async move {
-                                                    upload_to_receiver(
+                                                    let upload_res = upload_to_receiver(
                                                         &pool,
                                                         &raddr,
                                                         &fname2,
@@ -2048,16 +2138,23 @@ async fn handle_websocket(
                                                         app_clone.clone(),
                                                     )
                                                     .await;
+                                                    let final_status = match &upload_res {
+                                                        Ok(()) => "sent",
+                                                        Err(e) => {
+                                                            eprintln!("[手动下载] 上传失败: {}", e);
+                                                            "invalid"
+                                                        }
+                                                    };
                                                     let _ = crate::db::update_file_status_by_id(
                                                         &pool,
                                                         sender_msg_id,
-                                                        "sent",
+                                                        final_status,
                                                     )
                                                     .await;
                                                     let update = serde_json::json!({
                                                         "msg_type": "file_status_update",
                                                         "sender_msg_id": sender_msg_id,
-                                                        "file_status": "sent",
+                                                        "file_status": final_status,
                                                     });
                                                     let _ = ws_tx.send(update.to_string());
                                                     #[cfg(feature = "desktop")]
@@ -2113,7 +2210,7 @@ async fn handle_websocket(
                                                 let app_clone = state.app_handle.clone();
                                                 let fname2 = cached_name;
                                                 tokio::spawn(async move {
-                                                    upload_to_receiver(
+                                                    let upload_res = upload_to_receiver(
                                                         &pool,
                                                         &raddr,
                                                         &fname2,
@@ -2125,16 +2222,23 @@ async fn handle_websocket(
                                                         app_clone.clone(),
                                                     )
                                                     .await;
+                                                    let final_status = match &upload_res {
+                                                        Ok(()) => "sent",
+                                                        Err(e) => {
+                                                            eprintln!("[手动下载] 上传失败: {}", e);
+                                                            "invalid"
+                                                        }
+                                                    };
                                                     let _ = crate::db::update_file_status_by_id(
                                                         &pool,
                                                         sender_msg_id,
-                                                        "sent",
+                                                        final_status,
                                                     )
                                                     .await;
                                                     let update = serde_json::json!({
                                                         "msg_type": "file_status_update",
                                                         "sender_msg_id": sender_msg_id,
-                                                        "file_status": "sent",
+                                                        "file_status": final_status,
                                                     });
                                                     let _ = ws_tx.send(update.to_string());
                                                     #[cfg(feature = "desktop")]
@@ -2201,7 +2305,7 @@ async fn handle_websocket(
                                             let app_clone = state.app_handle.clone();
                                             let fname2 = fname.clone();
                                             tokio::spawn(async move {
-                                                upload_to_receiver(
+                                                let upload_res = upload_to_receiver(
                                                     &pool,
                                                     &raddr,
                                                     &fname2,
@@ -2213,18 +2317,25 @@ async fn handle_websocket(
                                                     app_clone.clone(),
                                                 )
                                                 .await;
+                                                let final_status = match &upload_res {
+                                                    Ok(()) => "sent",
+                                                    Err(e) => {
+                                                        eprintln!("[手动下载] 上传失败: {}", e);
+                                                        "invalid"
+                                                    }
+                                                };
                                                 // 上传完成 → 更新发送端 DB 状态
                                                 let _ = crate::db::update_file_status_by_id(
                                                     &pool,
                                                     sender_msg_id,
-                                                    "sent",
+                                                    final_status,
                                                 )
                                                 .await;
                                                 // 通知发送端前端更新 UI
                                                 let update = serde_json::json!({
                                                     "msg_type": "file_status_update",
                                                     "sender_msg_id": sender_msg_id,
-                                                    "file_status": "sent",
+                                                    "file_status": final_status,
                                                 });
                                                 let _ = ws_tx.send(update.to_string());
                                                 #[cfg(feature = "desktop")]
@@ -2626,6 +2737,10 @@ async fn upload_file_http(
 
     // 安全：文件名来自网络，必须净化后才能参与路径拼接。
     // 只允许单层文件名，拒绝 ../、绝对路径、盘符、NUL、Windows 保留名。
+    // 先解码一层百分号编码（部分Android提供方返回编码名），再净化。
+    if !file_name.is_empty() {
+        file_name = crate::utils::decode_display_name(&file_name);
+    }
     if !file_name.is_empty() {
         match crate::pathsafe::sanitize_filename(&file_name) {
             Ok(clean) => {
@@ -3198,7 +3313,9 @@ async fn upload_file_http(
         .map(|m| m.len())
         .unwrap_or(0);
 
-    if temp_size >= file_size && file_size > 0 {
+    // 空文件（file_size==0）同样走收尾：声明的空文件 SHA 已在上方强制校验，
+    // temp_size==0 时完成重命名与建记录（此前 >0 守卫使空文件永远不收尾）。
+    if temp_size >= file_size {
         // S8：SHA-256 校验。客户端声明了 hex 才严格比对，不符则拒绝并删除
         // 临时文件；未声明时走宽松模式，仅记日志（兼容旧客户端）。
         match declared_sha256.as_deref() {
@@ -4691,6 +4808,36 @@ mod transfer_integrity_tests {
         assert!(
             !dir.join("mismatch.bin").exists(),
             "校验失败后不得产出最终文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_empty_file_creates_zero_byte_record() {
+        // 回归：收尾条件原为 temp_size>=file_size && file_size>0，零字节文件
+        // 永远不收尾、不建最终文件；去掉 >0 守卫后应建空文件并通过空 SHA 校验。
+        let dir = temp_dir();
+        let (state, did) = new_test_state(&dir).await;
+        let empty_sha = crate::file_integrity::sha256_hex(&[]);
+
+        let fields = vec![
+            text("file_name", "empty.bin"),
+            text("file_size", "0"),
+            text("chunk_index", "0"),
+            text("chunk_total", "1"),
+            text("sender_msg_id", "msg-empty"),
+            text("sha256", &empty_sha),
+            file_field("chunk", "chunk.bin", Vec::new()),
+        ];
+        let resp = call_upload(state, &did, &fields).await;
+        assert_eq!(resp.status(), StatusCode::OK, "空文件上传应成功");
+
+        let meta = tokio::fs::metadata(dir.join("empty.bin"))
+            .await
+            .expect("空文件应在接收目录建出最终文件");
+        assert_eq!(meta.len(), 0, "空文件最终大小应为 0");
+        assert!(
+            !dir.join("empty.bin.downloading").exists(),
+            "收尾后不应残留 .downloading 临时文件"
         );
     }
 }

@@ -388,7 +388,7 @@ async function handleShareToUser(userId, userName, userAddr, sharedFiles) {
       console.log("[JS-App] 文件发送成功:", fileInfo.fileName);
     } catch (e) {
       console.error("[JS-App] 文件发送失败:", fileInfo.fileName, e);
-      alert(`发送文件失败: ${fileInfo.fileName}\n${errText(e)}`);
+      alert(`发送文件失败: ${fileInfo.fileName || "未命名文件"}\n${errText(e)}`);
     }
   }
 
@@ -439,7 +439,7 @@ async function startMessagePolling() {
       const statusChangedMessages = latestMessages.filter((msg) => {
         if (msg.timestamp > (window.lastMessageTimestamp || 0)) return false;
         const domEl = document.querySelector(`[data-msg-id="${cssEscape(msg.id)}"]`);
-        return domEl && domEl.dataset.status !== msg.status;
+        return domEl && (domEl.dataset.status !== msg.status || domEl.dataset.fileStatus !== (msg.file_status || ""));
       });
 
       // 3. 如果有新消息或状态变更
@@ -701,7 +701,7 @@ async function handleStartUpload(data) {
       }
     }
   } catch (e) {
-    console.error("[JS-App] 上传失败:", e.message);
+    console.error("[JS-App] 上传失败:", errText(e));
   }
 }
 

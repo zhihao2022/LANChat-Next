@@ -170,7 +170,13 @@ async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
             "ALTER TABLE messages ADD COLUMN status TEXT DEFAULT 'sent'",
             "ALTER TABLE messages ADD COLUMN sender_msg_id TEXT",
         ] {
-            let _ = sqlx::query(stmt).execute(pool).await;
+            match sqlx::query(stmt).execute(pool).await {
+                Ok(_) => {}
+                // 仅「列已存在」可忽略；其余错误（锁/只读/磁盘）必须上报，
+                // 否则会误标迁移完成、后续版本永不再重试而持续莫名 SQL 错误。
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => return Err(e),
+            }
         }
         // 标记迁移完成（format! 避免绑定参数不被 PRAGMA 接受）。
         let set = format!("PRAGMA user_version = {}", CURRENT_DB_VERSION);
@@ -184,20 +190,18 @@ async fn run_migrations(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
 async fn init_db_with_path(app_dir: PathBuf) -> Result<Pool<Sqlite>, sqlx::Error> {
     println!("[DB] 数据库路径: {:?}", app_dir);
 
-    // 确保目录一定存在
+    // 确保目录一定存在（失败以 Err 上报，禁止 unwrap 在 release 下整进程 abort）
     if !app_dir.exists() {
-        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).map_err(sqlx::Error::Io)?;
     }
 
     let db_path = app_dir.join("lanchat.db");
-    let db_url = format!("sqlite:{}", db_path.to_str().unwrap());
+    // 用 filename 选项建连（避免路径含 ?/# 时被 URL 解析截断）；create_if_missing 替代手建空文件。
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true);
 
-    // 检查文件是否存在，如果不存在，手动创建空文件
-    if !db_path.exists() {
-        std::fs::File::create(&db_path).unwrap();
-    }
-
-    let pool = SqlitePool::connect(&db_url).await?;
+    let pool = SqlitePool::connect_with(options).await?;
 
     // S8：WAL 模式 + 忙等待，提升并发读写可靠性（多线程下载/上传 + UI 查询）。
     // 内存库不支持 WAL（返回 memory），不报错即可。
@@ -330,10 +334,16 @@ pub async fn save_file_message(
     .bind(&peer_id).bind(&file_name).fetch_optional(pool).await.map_err(|e| e.to_string())?;
 
     if let Some((msg_id,)) = existing {
-        sqlx::query("UPDATE messages SET file_path = ?, file_status = ?, status = ? WHERE id = ?") // <--- 【修改 2】更新 status
+        // 复用在途记录时同步更新大小/时间，避免第二个同名文件沿用旧行旧大小串话。
+        sqlx::query("UPDATE messages SET file_path = ?, file_status = ?, status = ?, file_size = ?, timestamp = ? WHERE id = ?")
             .bind(&file_path)
             .bind(&file_status)
             .bind(&overall_status)
+            .bind(file_size as i64)
+            .bind(std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64)
             .bind(msg_id)
             .execute(pool)
             .await
@@ -834,6 +844,21 @@ pub async fn get_pending_messages(
     .map_err(|e| format!("查询挂起消息失败: {}", e))?;
 
     Ok(rows)
+}
+
+/// 标记单条消息为失败（可见终态，退出 pending 补发队列）。
+/// 用于数据异常/未确认信任等确定性失败，避免反复重试或伪装已送达。
+pub async fn mark_message_failed(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    msg_id: i64,
+) -> Result<(), String> {
+    sqlx::query("UPDATE messages SET status = 'failed', file_status = 'invalid' WHERE id = ?")
+        .bind(msg_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("标记消息失败态错误: {}", e))?;
+
+    Ok(())
 }
 
 /// 标记消息为已发送

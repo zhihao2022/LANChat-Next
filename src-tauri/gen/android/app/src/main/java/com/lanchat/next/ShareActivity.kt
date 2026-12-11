@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.system.Os
 import android.view.ViewGroup
 import android.widget.*
 
@@ -15,21 +16,68 @@ import android.widget.*
  * 检测主应用是否运行，如果运行则直接传递数据，否则启动主应用
  */
 class ShareActivity : Activity() {
-    
+
     private var sharedFiles: List<ShareFileInfo> = emptyList()
+
+    companion object {
+        // JNI：Rust 侧 fd 登记表。打开分享 fd 后登记，命令层只接受登记过的 fd。
+        @JvmStatic
+        private external fun nativeRegisterSharedFd(fd: Int)
+
+        // JNI：从 Rust 侧 fd 登记表注销（符号与 Rust 导出同名同类）。
+        @JvmStatic
+        private external fun nativeUnregisterSharedFd(fd: Int)
+
+        /**
+         * 注销并关闭一个已登记的分享 fd（覆盖旧分享 / 注入重试放弃时调用）。
+         * 必须先注销再关闭：fd 关闭后号码可能被 OS 复用给无关文件，
+         * 登记表残留会让 Rust 侧校验误认被复用的 fd。任一步失败只记日志
+         * 不抛异常（旧库缺符号时退化为仅关闭 fd，防泄漏优先）。
+         */
+        @JvmStatic
+        fun closeSharedFdQuietly(fd: Int) {
+            if (fd < 0) return
+            try {
+                nativeUnregisterSharedFd(fd)
+            } catch (t: Throwable) {
+                println("[ShareActivity] fd 注销登记失败: ${t.message}")
+            }
+            try {
+                Os.close(fd)
+            } catch (t: Throwable) {
+                println("[ShareActivity] fd 关闭失败: ${t.message}")
+            }
+        }
+    }
     
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
         println("[ShareActivity] 收到分享 Intent")
         
-        // 处理分享数据
-        if (!handleShareIntent(intent)) {
+        // 处理分享数据（恶意 Intent 的类型混淆等异常不得崩进程）
+        val handled = try {
+            handleShareIntent(intent)
+        } catch (e: Exception) {
+            println("[ShareActivity] 分享 Intent 处理失败: ${e.message}")
+            false
+        }
+        if (!handled) {
             finishAndRemoveTask()
             return
         }
         
-        // 保存分享数据到全局单例
+        // 保存分享数据到全局单例。覆盖前先注销并关闭旧列表的 fd：
+        // 旧 fd 无人持有会泄漏，且号码被复用后登记表残留会误判新文件。
+        // 同一引用时跳过（防御重复赋值把刚写入的 fd 误关）。
+        val previousSharedFiles = ShareDataHolder.sharedFiles
+        if (previousSharedFiles != null && previousSharedFiles !== sharedFiles) {
+            previousSharedFiles.forEach { oldFile ->
+                if (oldFile.fd >= 0) {
+                    closeSharedFdQuietly(oldFile.fd)
+                }
+            }
+        }
         ShareDataHolder.sharedFiles = sharedFiles
         
         // 检查主应用是否在运行
@@ -47,7 +95,8 @@ class ShareActivity : Activity() {
     }
     
     private fun isMainActivityRunning(): Boolean {
-        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        // as? 兜底：系统服务类型由框架保证，正常不会失败；失败按「未运行」走启动路径。
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
         val runningTasks = activityManager.appTasks
         
         for (task in runningTasks) {
@@ -129,6 +178,11 @@ class ShareActivity : Activity() {
     }
     
     private fun getFileInfo(uri: Uri, mimeType: String): ShareFileInfo? {
+        // 只接受 content:// 授权通道（拒绝 file:// 任意本机路径）
+        if (uri.scheme != "content") {
+            println("[ShareActivity] 拒绝非 content URI")
+            return null
+        }
         return try {
             var fileName = "unknown"
             var fileSize = 0L
@@ -179,7 +233,11 @@ class ShareActivity : Activity() {
                 val pfd = contentResolver.openFileDescriptor(uri, "r")
                 if (pfd != null) {
                     val detachedFd = pfd.detachFd()
-                    println("[ShareActivity] 成功获取文件描述符: fd=$detachedFd")
+                    try {
+                        nativeRegisterSharedFd(detachedFd)
+                    } catch (t: Throwable) {
+                        println("[ShareActivity] fd 登记失败: ${t.message}")
+                    }
                     detachedFd
                 } else {
                     println("[ShareActivity] 无法打开文件描述符")
@@ -190,7 +248,8 @@ class ShareActivity : Activity() {
                 -1
             }
             
-            ShareFileInfo(uri.toString(), fileName, fileSize, mimeType, fd)
+            if (fd < 0) return null
+            ShareFileInfo(uri.toString(), fileName.take(255), fileSize, mimeType, fd)
         } catch (e: Exception) {
             println("[ShareActivity] 获取文件信息失败: ${e.message}")
             null

@@ -123,13 +123,11 @@ fn main() {
 
             let pool = tauri::async_runtime::block_on(async {
                 if let Some(dir) = db_dir {
-                    lanchat::db::init_db_standalone(Some(std::path::PathBuf::from(dir)))
-                        .await
-                        .expect("DB error")
+                    lanchat::db::init_db_standalone(Some(std::path::PathBuf::from(dir))).await
                 } else {
-                    db::init_db(&handle).await.expect("DB error")
+                    db::init_db(&handle).await
                 }
-            });
+            })?;
 
             let my_name = tauri::async_runtime::block_on(async {
                 db::get_username(&pool)
@@ -137,12 +135,13 @@ fn main() {
                     .unwrap_or_else(|_| "Unknown".into())
             });
 
-            let my_id = tauri::async_runtime::block_on(async {
-                db::get_user_id(&pool).await.expect("无法获取或生成用户 ID")
-            });
+            let my_id = tauri::async_runtime::block_on(async { db::get_user_id(&pool).await })
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
-            let port: u16 = cli_port
-                .unwrap_or_else(|| lanchat::config_file::get_port_from_config().unwrap_or(8888));
+            let port: u16 =
+                lanchat::config_file::sanitize_port(cli_port.unwrap_or_else(|| {
+                    lanchat::config_file::get_port_from_config().unwrap_or(8888)
+                }));
 
             let notif_enabled = tauri::async_runtime::block_on(async {
                 lanchat::db::get_notifications_enabled(&pool).await
@@ -172,87 +171,102 @@ fn main() {
                 ("显示窗口", "开启通知", "退出")
             };
 
-            // 创建托盘菜单（现在 DB 已就绪）
-            let show_item = MenuItem::with_id(app, "show", show_text, true, None::<&str>)?;
-            let toggle_notif = tauri::menu::CheckMenuItem::with_id(
-                app,
-                "toggle_notif",
-                notif_text,
-                true,
-                notif_enabled,
-                None::<&str>,
-            )?;
-            let toggle_notif_clone = toggle_notif.clone();
-            let notif_enabled_atomic =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(notif_enabled));
-            let quit_item = MenuItem::with_id(app, "quit", quit_text, true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &toggle_notif, &quit_item])?;
+            // 创建托盘菜单（现在 DB 已就绪）。
+            // 托盘整体降级：图标缺失/构建失败只跳过托盘（主窗口仍可用，关闭到托盘后
+            // 可通过再次启动找回——单实例插件会聚焦已有窗口），不得拖垮整个 setup
+            // （release panic=abort 下 ? 传播到这里同样致命，故闭包收集错误统一降级）。
+            let tray_result: Result<(), Box<dyn std::error::Error>> = (|| {
+                let show_item = MenuItem::with_id(app, "show", show_text, true, None::<&str>)?;
+                let toggle_notif = tauri::menu::CheckMenuItem::with_id(
+                    app,
+                    "toggle_notif",
+                    notif_text,
+                    true,
+                    notif_enabled,
+                    None::<&str>,
+                )?;
+                let toggle_notif_clone = toggle_notif.clone();
+                let notif_enabled_atomic =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(notif_enabled));
+                let quit_item = MenuItem::with_id(app, "quit", quit_text, true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &toggle_notif, &quit_item])?;
 
-            // 注册托盘菜单项到状态（供 set_language 热更新）
-            #[cfg(all(feature = "desktop", not(target_os = "android")))]
-            handle.manage(lanchat::commands::TrayMenuItems {
-                show_item: show_item.clone(),
-                toggle_notif: toggle_notif.clone(),
-                quit_item: quit_item.clone(),
-            });
+                #[cfg(all(feature = "desktop", not(target_os = "android")))]
+                handle.manage(lanchat::commands::TrayMenuItems {
+                    show_item: show_item.clone(),
+                    toggle_notif: toggle_notif.clone(),
+                    quit_item: quit_item.clone(),
+                });
 
-            // 创建托盘图标
-            let _tray = TrayIconBuilder::with_id("main")
-                .menu(&menu)
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("LANChat-Next")
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-                        let _ = app.emit("open-latest-unread", ());
-                    }
-                    "toggle_notif" => {
-                        let current =
-                            notif_enabled_atomic.load(std::sync::atomic::Ordering::Relaxed);
-                        let new_state = !current;
-                        notif_enabled_atomic.store(new_state, std::sync::atomic::Ordering::Relaxed);
-                        let _ = toggle_notif_clone.set_checked(new_state);
-                        // 持久化到 DB
-                        let pool = {
-                            let state = app.state::<lanchat::db::DbState>();
-                            state.pool.clone()
-                        };
-                        tauri::async_runtime::block_on(async {
-                            let _ = lanchat::db::set_notifications_enabled(&pool, new_state).await;
-                        });
-                        // 通知 JS 刷新缓存
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.emit("notifications-changed", new_state);
-                        }
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button,
-                        button_state,
-                        ..
-                    } = event
-                    {
-                        if button == tauri::tray::MouseButton::Left
-                            && button_state == tauri::tray::MouseButtonState::Up
-                        {
-                            let app = tray.app_handle();
+                let tray_icon = app.default_window_icon().cloned().ok_or_else(
+                    || -> Box<dyn std::error::Error> { "缺少默认窗口图标".into() },
+                )?;
+                let _tray = TrayIconBuilder::with_id("main")
+                    .menu(&menu)
+                    .icon(tray_icon)
+                    .tooltip("LANChat-Next")
+                    .on_menu_event(move |app, event| match event.id.as_ref() {
+                        "show" => {
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.show();
                                 let _ = window.set_focus();
                             }
                             let _ = app.emit("open-latest-unread", ());
                         }
-                    }
-                })
-                .build(app)?;
+                        "toggle_notif" => {
+                            let current =
+                                notif_enabled_atomic.load(std::sync::atomic::Ordering::Relaxed);
+                            let new_state = !current;
+                            notif_enabled_atomic
+                                .store(new_state, std::sync::atomic::Ordering::Relaxed);
+                            let _ = toggle_notif_clone.set_checked(new_state);
+                            let pool = {
+                                let state = app.state::<lanchat::db::DbState>();
+                                state.pool.clone()
+                            };
+                            // 菜单线程同步 block_on 写 DB 会冻结界面（busy_timeout 5s），改 spawn；
+                            // 写失败记日志（勾选状态以 DB 为准，下次启动纠正）。
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(e) =
+                                    lanchat::db::set_notifications_enabled(&pool, new_state).await
+                                {
+                                    eprintln!("[Main] 保存通知开关失败: {}", e);
+                                }
+                            });
+                            if let Some(window) = app.get_webview_window("main") {
+                                let _ = window.emit("notifications-changed", new_state);
+                            }
+                        }
+                        "quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button,
+                            button_state,
+                            ..
+                        } = event
+                        {
+                            if button == tauri::tray::MouseButton::Left
+                                && button_state == tauri::tray::MouseButtonState::Up
+                            {
+                                let app = tray.app_handle();
+                                if let Some(window) = app.get_webview_window("main") {
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                                let _ = app.emit("open-latest-unread", ());
+                            }
+                        }
+                    })
+                    .build(app)?;
+                Ok(())
+            })();
+            if let Err(e) = tray_result {
+                eprintln!("[Main] 托盘初始化失败（不影响主窗口使用）: {}", e);
+            }
 
             // 创建 PeerManager 并启动服务（DB 已就绪，无需再次 block_on）
             let peer_manager = Arc::new(PeerManager::new());
