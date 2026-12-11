@@ -44,9 +44,10 @@
 
 修复后门禁：fmt/clippy 三口径干净、web 测试 142 passed、node --check 三 JS 文件通过、双实例 e2e 复测 21/21 PASS。
 
-## 进行中
+## 已完成（发布）
 
-- [ ] push、`feature/p2p` CI（Windows x64/ARM64 + Android + Linux 信令）、合并 main、tag `v0.3.0-beta.1` 发布 Pre-release。
+- [x] push `feature/p2p`，PR #1 构建门禁全绿（Windows x64/ARM64、审计、Rust 回归、Linux 信令、Android 构建、模拟器冒烟），合并 main（merge commit `8c56486`）。
+- [x] tag `v0.3.0-beta.1` 发布 Pre-release（Release run 48787618171 全绿）：资产含双架构 NSIS、Android APK、`lanchat-web-{x64,arm64}.exe`、`lanchat-signaling{-x64,-arm64}.exe` 与 Linux `lanchat-signaling`、`SHA256SUMS.txt`。
 
 ## 待决/风险
 
