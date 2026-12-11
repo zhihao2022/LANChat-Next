@@ -7,7 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
-import android.system.Os
+import android.os.ParcelFileDescriptor
 import android.view.ViewGroup
 import android.widget.*
 
@@ -43,7 +43,8 @@ class ShareActivity : Activity() {
                 println("[ShareActivity] fd 注销登记失败: ${t.message}")
             }
             try {
-                Os.close(fd)
+                // Os.close 需要 FileDescriptor 对象；用 adoptFd 接管后关闭等效
+                ParcelFileDescriptor.adoptFd(fd).close()
             } catch (t: Throwable) {
                 println("[ShareActivity] fd 关闭失败: ${t.message}")
             }
