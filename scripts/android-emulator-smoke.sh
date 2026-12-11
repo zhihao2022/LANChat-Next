@@ -316,6 +316,33 @@ adb logcat -d > "$ART/logcat-launch.txt" 2>&1
 assert_alive_for "$ALIVE_SECONDS"
 pass "process stayed alive for ${ALIVE_SECONDS}s after launch"
 
+# 主界面 dump + GMS 连带 kill 环境恢复：dump 落到 launcher（或 dump 本身失败）
+# 且 logcat 精确命中 FontsProvider 连带 kill 签名时，重启应用并重 dump 一次。
+# 恢复只解决观察条件（应用被系统误杀后回到前台），断言仍由调用方执行；
+# 无签名时直接返回失败，不吞真实故障。kill 可能在 ensure_foreground 成功后、
+# dump 完成前落下（beta.7 发布 run 48756155723 实测），故恢复点放在 dump 之后。
+dump_main_ui_with_recovery() {
+  local purpose="$1"
+  ensure_foreground "$purpose"
+  dismiss_system_anr
+  if dump_ui "$ART/uiautomator-main.xml" && grep -q "$PKG" "$ART/uiautomator-main.xml"; then
+    return 0
+  fi
+  if [ "$GMS_KILL_RETRIES" -gt 0 ] && gms_fonts_kill_found "${PID2:-${PID:-}}"; then
+    GMS_KILL_RETRIES=$((GMS_KILL_RETRIES - 1))
+    info "ENVIRONMENTAL KILL before $purpose: $PKG was killed as a GMS FontsProvider dependency (emulator artifact, not an app crash); relaunching (retries left: $GMS_KILL_RETRIES)"
+    launch_app
+    if ! PID="$(wait_for_pid 30)"; then
+      return 1
+    fi
+    ensure_foreground "$purpose (after GMS relaunch)"
+    dismiss_system_anr
+    dump_ui "$ART/uiautomator-main.xml"
+    return $?
+  fi
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 # 3. UI 渲染断言（结构 + 已验证的稳定字符串，兼容中/英两种语言）
 #    来源：src/index.html 顶部按钮与 src/js/ui.js 的 i18n 字典：
@@ -325,10 +352,8 @@ pass "process stayed alive for ${ALIVE_SECONDS}s after launch"
 # launcher）；launcher 自身 ANR 的系统模态对话框也会遮挡 UI 层级（run
 # 48706525490 实测）。dump 前依次确保前台、关闭非本应用的系统对话框；
 # 真实崩溃仍由下述断言失败阻断。
-ensure_foreground "main UI dump"
-dismiss_system_anr
-if ! dump_ui "$ART/uiautomator-main.xml"; then
-  fail "uiautomator dump failed after 3 retries"
+if ! dump_main_ui_with_recovery "main UI dump"; then
+  fail "uiautomator dump failed or app window not present after GMS recovery check"
 fi
 grep -q "$PKG" "$ART/uiautomator-main.xml" || fail "app window ($PKG) not present in UI hierarchy"
 NODE_COUNT=""
@@ -366,10 +391,8 @@ pass "force-stop + relaunch succeeded (pid $PID2 alive)"
 # ---------------------------------------------------------------------------
 # 退出/重启之后再次确保前台，并清掉可能遮挡 dump 的系统 ANR 对话框，
 # 避免 GMS 连带 kill / 启动器 ANR 在重启窗口内把应用打回后台或遮挡 UI。
-ensure_foreground "settings panel"
-dismiss_system_anr
-# 重新 dump 主界面，确保用于定位设置按钮的 bounds 来自当前前台状态。
-if ! dump_ui "$ART/uiautomator-main.xml"; then
+# 重新 dump 主界面（带 GMS 误杀恢复），确保定位设置按钮的 bounds 来自当前前台状态。
+if ! dump_main_ui_with_recovery "settings panel"; then
   fail "uiautomator dump failed before settings interaction"
 fi
 SETTINGS_LINE=""
