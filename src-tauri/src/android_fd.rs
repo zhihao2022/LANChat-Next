@@ -255,6 +255,8 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        // 线程池线程残留的 pending exception 会在此后的 JNI 调用入口触发 ART abort。
+        let _ = take_pending_exception(&mut env, "from_content_uri 入口");
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
 
         let content_resolver = env
@@ -333,6 +335,7 @@ impl AndroidFile {
         let mut env = vm
             .attach_current_thread()
             .map_err(|e| format!("无法附加到当前线程: {}", e))?;
+        let _ = take_pending_exception(&mut env, "query_content_uri_info 入口");
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
 
         let content_resolver = env
@@ -360,7 +363,7 @@ impl AndroidFile {
             .l()
             .map_err(|e| format!("转换失败: {}", e))?;
 
-        let cursor = env.call_method(
+        let cursor_result = env.call_method(
             &content_resolver,
             "query",
             "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
@@ -371,8 +374,16 @@ impl AndroidFile {
                 JValue::Object(&JObject::null()),
                 JValue::Object(&JObject::null()),
             ],
-        ).map_err(|e| format!("query 失败: {}", e))?
-        .l().map_err(|e| format!("转换失败: {}", e))?;
+        );
+        // query 对过期 URI 会抛 SecurityException/FileNotFoundException；
+        // 必须先清除 pending exception 再返回 Err，否则毒化当前线程的 JNIEnv。
+        if let Some(msg) = take_pending_exception(&mut env, "ContentResolver.query") {
+            return Err(msg);
+        }
+        let cursor = cursor_result
+            .map_err(|e| format!("query 失败: {}", e))?
+            .l()
+            .map_err(|e| format!("转换失败: {}", e))?;
 
         if cursor.is_null() {
             return Err("ContentResolver.query 返回 null".to_string());
@@ -658,24 +669,141 @@ impl AndroidFile {
 
     /// JNI：主动调用 Kotlin 的 launchSafFilePicker 唤起系统文件选择器
     pub fn trigger_saf_picker_jni() -> Result<(), String> {
-        use jni::objects::JObject;
-        use jni::JavaVM;
-
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
-            .map_err(|e| format!("获取 JavaVM 失败: {}", e))?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| format!("附加线程失败: {}", e))?;
-
-        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
-
-        env.call_method(&activity, "launchSafFilePicker", "()V", &[])
-            .map_err(|e| format!("JNI 调用 launchSafFilePicker 失败: {}", e))?;
-
+        call_activity_method("launchSafFilePicker", None)?;
         println!("[AndroidFD] JNI 已触发 launchSafFilePicker");
         Ok(())
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MainActivity 注册表
+//
+// 不能把 ndk_context 的 context 当作 Activity 使用：tao >= 0.37
+//（Tauri 2.11+ / wry 0.58，见 b6a88cf 的升级）初始化 ndk_context 时
+// 传入的是 activity.getApplicationContext() 的 GlobalRef，context 实际
+// 类型是 Application。而 launchSafFilePicker / openFile / shareFile 只
+// 定义在 MainActivity 上，对 Application 调用会抛 NoSuchMethodError。
+// jni crate 在 Java 异常时只返回 Err、不会清除 pending exception，残留
+// 异常会毒化 Tokio 线程池线程的 JNIEnv，ART 在下一次 JNI 调用时以
+// "JNI DETECTED ERROR ... pending exception" 直接 abort，表现为点上传、
+// 点已接收文件等文件操作即闪退。
+//
+// 因此由 Kotlin 在 onCreate/onResume 回调 nativeRegisterActivity 把
+// Activity 本身注册为 GlobalRef；Rust 只经注册表调用 Activity 方法，
+// 且每次调用后都 describe+clear 异常。若注册表为空则直接返回 Err，
+// 绝不再对 ndk_context 的 context 调用 Activity 专属方法。
+// ═══════════════════════════════════════════════════════════════
+
+#[cfg(target_os = "android")]
+fn activity_ref() -> &'static std::sync::Mutex<Option<jni::objects::GlobalRef>> {
+    static ACTIVITY: OnceLock<std::sync::Mutex<Option<jni::objects::GlobalRef>>> = OnceLock::new();
+    ACTIVITY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(target_os = "android")]
+fn registered_activity() -> Option<jni::objects::GlobalRef> {
+    activity_ref().lock().ok().and_then(|g| g.clone())
+}
+
+/// 清除并报告当前线程 pending 的 Java 异常（若有）。
+/// 返回 Some 时表示刚清除了一次异常，调用方应转为 Err 返回，
+/// 避免异常残留到下一次 JNI 调用触发 ART abort。
+#[cfg(target_os = "android")]
+fn take_pending_exception(env: &mut jni::JNIEnv, what: &str) -> Option<String> {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        eprintln!("[AndroidFD] 已清除 {what} 时的 Java 异常（防止毒化 JNIEnv 线程）");
+        Some(format!("{what} 抛出 Java 异常（已清除 pending exception）"))
+    } else {
+        None
+    }
+}
+
+/// 调用 MainActivity 上的方法（launchSafFilePicker / openFile / shareFile）。
+/// arg 为 None 时调用无参方法，否则调用 (String) -> V 方法。
+#[cfg(target_os = "android")]
+pub fn call_activity_method(method: &str, arg: Option<&str>) -> Result<(), String> {
+    use jni::objects::{JObject, JValue};
+    use jni::JavaVM;
+
+    // 只从 ndk_context 取 JavaVM；其 context 在新 tao 下是 Application，
+    // 不是 Activity，禁止再用它调用 Activity 专属方法。
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }
+        .map_err(|e| format!("获取 JavaVM 失败: {e}"))?;
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("附加线程失败: {e}"))?;
+
+    // 线程池线程可能残留上一次失败的 pending exception，先清掉，避免本次
+    // JNI 调用在入口就被 ART 以 "pending exception" 判死。
+    let _ = take_pending_exception(&mut env, "call_activity_method 入口");
+
+    let activity = registered_activity().ok_or_else(|| {
+        "MainActivity 未注册：Kotlin 尚未回调 nativeRegisterActivity（检查 onCreate/onResume）"
+            .to_string()
+    })?;
+
+    let result = match arg {
+        Some(path) => {
+            let jpath = env
+                .new_string(path)
+                .map_err(|e| format!("创建字符串失败: {e}"))?;
+            env.call_method(
+                activity.as_obj(),
+                method,
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&JObject::from(jpath))],
+            )
+        }
+        None => env.call_method(activity.as_obj(), method, "()V", &[]),
+    };
+
+    if let Some(msg) = take_pending_exception(&mut env, method) {
+        return Err(format!("JNI 调用 {method} 失败: {msg}"));
+    }
+    result
+        .map(|_| ())
+        .map_err(|e| format!("JNI 调用 {method} 失败: {e}"))
+}
+
+/// JNI 导出：供 Kotlin 在 onCreate/onResume 注册当前 MainActivity 实例。
+/// 函数名必须严格匹配 Kotlin 的包名: com_lanchat_next_MainActivity_nativeRegisterActivity
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_lanchat_next_MainActivity_nativeRegisterActivity(
+    mut env: jni::JNIEnv,
+    activity: jni::objects::JObject,
+) {
+    match env.new_global_ref(&activity) {
+        Ok(global_ref) => {
+            let old = match activity_ref().lock() {
+                Ok(mut guard) => guard.replace(global_ref),
+                Err(_) => None,
+            };
+            // 在锁外释放旧 GlobalRef（DeleteGlobalRef 可能触发 JNI）。
+            drop(old);
+            println!("[AndroidFD] MainActivity 已注册（供文件选择器/打开/分享 JNI 调用）");
+        }
+        Err(e) => eprintln!("[AndroidFD] MainActivity GlobalRef 创建失败: {e}"),
+    }
+}
+
+/// JNI 导出：供 Kotlin 在 onDestroy 注销 MainActivity 实例。
+/// 函数名必须严格匹配 Kotlin 的包名: com_lanchat_next_MainActivity_nativeUnregisterActivity
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_lanchat_next_MainActivity_nativeUnregisterActivity(
+    _env: jni::JNIEnv,
+    _activity: jni::objects::JObject,
+) {
+    let old = match activity_ref().lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => None,
+    };
+    drop(old);
+    println!("[AndroidFD] MainActivity 已注销");
 }
 
 /// JNI 导出：供 Kotlin 在选完文件并提取持久化权限后回调

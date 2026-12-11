@@ -1,11 +1,15 @@
 # LANChat 开发进度
 
 > 本文件用于跨会话/跨 Agent 恢复任务。每次完成主要模块后更新。
-> 最后更新：2026-12-10（许可证事项已解决：根目录 `LICENSE` 落盘，MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，上游 cap153 归属保留；不再是发布阻断项。此前 2026-12-09：MIT 授权证据归档 + 第三方声明进入发布包 + CI 门槛复核；S8 SHA 双重哈希修复与文件字节隔离测试）。
+> 最后更新：2026-12-11（Android 文件操作闪退修复：tao ≥0.37 把 ndk_context 上下文从 Activity 改为 Application，Rust 侧对它调用 MainActivity 专属方法抛 NoSuchMethodError 且未清 pending exception，毒化 JNIEnv 线程后 ART abort；已改为 Kotlin 注册 Activity GlobalRef + JNI 异常清理，尚待真机验证。此前 2026-12-10：许可证事项已解决：根目录 `LICENSE` 落盘，MIT 正文 + `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，上游 cap153 归属保留；不再是发布阻断项。此前 2026-12-09：MIT 授权证据归档 + 第三方声明进入发布包 + CI 门槛复核；S8 SHA 双重哈希修复与文件字节隔离测试）。
 
 ## 当前阶段
 
 **阶段：S0–S9 全部完成；完成品牌统一（LANChat-Next / 0.2.0-beta.3 / com.lanchat.next）、Web 模式不安全功能禁用、CI 精简为 Windows x64+ARM64 NSIS、两实例隔离端到端验证。本地可用版本已产出 ARM64 NSIS 安装包。许可证事项已解决（`LICENSE` 已落盘，见 `docs/LICENSE_STATUS.md`），不再是发布阻断项。2026-12-10 新增 Android 启动闪退修复 + x86_64 模拟器运行门禁（见 `.github/workflows/android-emulator.yml`）。**
+
+### 2026-12-11 本会话进展
+
+- **【Android 文件操作点击即闪退修复】** 症状：点上传（SAF）按钮、点已接收文件、分享等任何文件操作都闪退。根因链：`b6a88cf` 把 Tauri 升到 2.13（tao 0.38）后，tao 初始化 `ndk_context` 时传入 `getApplicationContext()` 的 GlobalRef（tao ≤0.34 传的是 Activity 本身），但 `android_fd.rs::trigger_saf_picker_jni` 与 `commands.rs` 的 `open_file_in_android`/`share_file_to_other_app` 仍把 `ctx.context()` 当 MainActivity 调用 `launchSafFilePicker`/`openFile`/`shareFile` → Application 无此方法抛 `NoSuchMethodError`；jni 0.21 返回 Err 时不清除 pending exception，残留异常毒化 Tokio 线程的 JNIEnv，ART 在下一次 JNI 调用时 abort。修复：① Kotlin `MainActivity` 在 onCreate/onResume 回调新增 JNI `nativeRegisterActivity`（onDestroy 注销），Rust 注册表保存 GlobalRef；② 新增 `android_fd::call_activity_method` 统一经注册表调用、调用前后 describe+clear 异常，注册表为空则直接 Err 而不再误调；③ `open_file_in_android` 补 `fd:{msg_id}` → FdContentProvider URI 转换（此前已发送文件点了静默无反应）；④ SAF `launch` 与 `query_content_uri_info` 的异常一并捕获/清除。仅需 Context 的调用（getContentResolver 等）保持不变（ApplicationContext 同样适用）。验证：`cargo fmt --check` 干净、宿主机 `cargo check --features desktop` 通过；本机无 Android SDK/NDK，Android target 类型检查未跑（jni API 已逐项对照 0.21.1 源码核对），**待真机/CI 构建 APK 后按 RELEASE_VERIFICATION 的 SAF/分享用例验证**。
 
 ### 2026-12-09 本会话进展（HISTORY）
 

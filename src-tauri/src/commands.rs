@@ -1531,29 +1531,10 @@ pub async fn share_file_to_other_app(
 
     println!("[Command] 准备分享文件到其他应用: {}", final_path);
 
-    use jni::objects::JValue;
-
-    let context = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }
-        .map_err(|e| format!("获取 JavaVM 失败: {}", e))?;
-
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("附加线程失败: {}", e))?;
-
-    let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
-
-    let file_path_jstring = env
-        .new_string(&final_path)
-        .map_err(|e| format!("创建字符串失败: {}", e))?;
-
-    env.call_method(
-        activity,
-        "shareFile",
-        "(Ljava/lang/String;)V",
-        &[JValue::Object(&file_path_jstring)],
-    )
-    .map_err(|e| format!("调用 shareFile 失败: {}", e))?;
+    // 必须调用已注册的 MainActivity：ndk_context 的 context 在 tao >= 0.37
+    // 下是 Application，对它调用 shareFile 会抛 NoSuchMethodError 并毒化
+    // JNIEnv 线程（见 android_fd::call_activity_method 的说明）。
+    crate::android_fd::call_activity_method("shareFile", Some(&final_path))?;
 
     println!("[Command] 分享文件命令已发送到 Android");
     Ok(())
@@ -1573,31 +1554,25 @@ pub async fn share_file_to_other_app(
 #[cfg(target_os = "android")]
 #[tauri::command]
 pub async fn open_file_in_android(#[allow(non_snake_case)] filePath: String) -> Result<(), String> {
-    println!("[Command] 准备打开文件: {}", filePath);
+    // fd:{msg_id} → FdContentProvider URI，与 share_file_to_other_app 对齐。
+    // 已发送文件的路径存的就是 fd:{msg_id}，以前直接传给 Kotlin 会被当作
+    // 文件系统路径，File("fd:...").exists() 为 false 后静默返回，点了没反应。
+    let final_path = if filePath.starts_with("fd:") {
+        let msg_id = &filePath[3..];
+        let msg_id_i64: i64 = msg_id.parse().unwrap_or(0);
+        let file_name = crate::android_fd::get_cached_file_name(msg_id_i64)
+            .unwrap_or_else(|| "file".to_string());
+        format!("content://com.lanchat.next.fdprovider/{msg_id}/{file_name}")
+    } else {
+        filePath.clone()
+    };
 
-    use jni::objects::JValue;
+    println!("[Command] 准备打开文件: {}", final_path);
 
-    let context = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }
-        .map_err(|e| format!("获取 JavaVM 失败: {}", e))?;
-
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("附加线程失败: {}", e))?;
-
-    let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
-
-    let file_path_jstring = env
-        .new_string(&filePath)
-        .map_err(|e| format!("创建字符串失败: {}", e))?;
-
-    env.call_method(
-        activity,
-        "openFile",
-        "(Ljava/lang/String;)V",
-        &[JValue::Object(&file_path_jstring)],
-    )
-    .map_err(|e| format!("调用 openFile 失败: {}", e))?;
+    // 必须调用已注册的 MainActivity：ndk_context 的 context 在 tao >= 0.37
+    // 下是 Application，对它调用 openFile 会抛 NoSuchMethodError 并毒化
+    // JNIEnv 线程（见 android_fd::call_activity_method 的说明）。
+    crate::android_fd::call_activity_method("openFile", Some(&final_path))?;
 
     println!("[Command] 打开文件命令已发送到 Android");
     Ok(())

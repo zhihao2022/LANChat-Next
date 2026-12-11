@@ -26,6 +26,13 @@ class MainActivity : TauriActivity() {
     // ─── JNI：Rust 侧的回调 ───
     private external fun nativeOnSafFileSelected(uri: String, name: String, size: Long)
 
+    // ─── JNI：把当前 Activity 注册到 Rust 侧 ───
+    // ndk_context 的 context 在 tao >= 0.37（Tauri 2.11+）下是 Application
+    // 而不是本 Activity，Rust 不能再靠它调用 launchSafFilePicker/openFile/
+    // shareFile；改为 onCreate/onResume 时显式回调注册 GlobalRef。
+    private external fun nativeRegisterActivity()
+    private external fun nativeUnregisterActivity()
+
     private var pendingSharedFiles: List<SharedFileInfo>? = null
     private var webView: WebView? = null
     private var shareReceiver: BroadcastReceiver? = null
@@ -56,17 +63,36 @@ class MainActivity : TauriActivity() {
         
         // 注册广播接收器
         registerShareReceiver()
-        
+
         // 检测冷启动是否来自通知点击
         checkNotificationLaunch(intent)
+
+        // super.onCreate() 已完成 WryActivity 的 native 库加载，此刻注册安全；
+        // 若失败 onResume 会再试一次（幂等）。
+        registerActivityWithRust()
+    }
+
+    private fun registerActivityWithRust() {
+        try {
+            nativeRegisterActivity()
+        } catch (t: Throwable) {
+            println("[MainActivity] 注册 Activity 到 Rust 失败（onResume 时再试）: ${t.message}")
+        }
     }
 
     /**
      * 供 Rust JNI 调用：打开 SAF 文件选择器
      */
+    @Keep   // Rust 经 JNI 按名调用，禁止混淆改名（类级 keep 规则之外再加一层保险）
     fun launchSafFilePicker() {
         runOnUiThread {
-            safPickerLauncher.launch(arrayOf("*/*"))
+            try {
+                safPickerLauncher.launch(arrayOf("*/*"))
+            } catch (e: Exception) {
+                // Activity 已销毁/未 Resume 时 launch 会抛 IllegalStateException，
+                // 不捕获会直接崩溃在 UI 线程上。
+                println("[MainActivity] SAF 选择器启动失败: ${e.message}")
+            }
         }
     }
 
@@ -196,6 +222,12 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        // 注销 Rust 侧注册的 Activity 引用，避免后续 JNI 调用到已销毁实例
+        try {
+            nativeUnregisterActivity()
+        } catch (t: Throwable) {
+            println("[MainActivity] 注销 Activity 注册失败: ${t.message}")
+        }
         super.onDestroy()
         // 注销广播接收器
         shareReceiver?.let {
@@ -239,6 +271,8 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         println("[MainActivity] onResume 被调用")
+        // 幂等地再注册一次：覆盖 onCreate 时 native 库尚未加载完成的时序问题。
+        registerActivityWithRust()
         checkAndPushSharedFiles()
     }
     
