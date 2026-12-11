@@ -213,10 +213,10 @@
 ## 8. 开放决策（需项目所有者确认）
 
 1. ~~**LICENSE 版权人**~~（**已解决，2026-12-10**）：上游 README 声明 MIT 但无具体版权行；根目录已新增 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖 LANChat-Next 新增改动），上游 cap153 代码版权与提交历史保留。详见 `docs/LICENSE_STATUS.md` 与 `THIRD_PARTY_NOTICES.md`。不再是发布阻断项。
-2. **认证模型**：本文档采用"每安装实例 Ed25519 身份 + TOFU + TLS pinning"（见 `docs/DEVICE_AUTH_DESIGN.md`）。替代方案是"局域网共享口令"，实现更轻但无法抵御同网段主动攻击者，不推荐。
-3. **TLS 落地阶段**：本文档把 TLS 放在 S6（P0 止血之后）。若要求 P0 阶段就加密，需把 S6 提前到 S4 之前，代价是 S4/S5/S7 都延后且无法独立验收。
-4. **是否保留 v1 心跳兼容**：当前设计接受 v1 但标记 `unverified` 且禁止用于文件传输。若可接受只与 v2 客户端互通，可直接拒绝 v1，实现更简单。
-5. **Android 是否一并修**：本计划以 Windows/Linux 桌面与 Web 为主线；Android 复用同一身份与 TLS 层，但双轨文件路径（`android_fd.rs`）需单独验证。
+2. ~~**认证模型**~~（**已选定并落地**）：采用"每安装实例 Ed25519 身份 + TOFU + TLS pinning"（见 `docs/DEVICE_AUTH_DESIGN.md`），S3–S7 已实现；beta.4 起文件传输要求用户确认（Trusted）后才放行。
+3. ~~**TLS 落地阶段**~~（**已落地**）：TLS/mTLS + SPKI pinning 已于 S6 全平台落地，无明文回退。
+4. ~~**是否保留 v1 心跳兼容**~~（**已决定不兼容**）：直接拒绝 v1 心跳，只与 v2 客户端互通（S4 落地）。
+5. ~~**Android 是否一并修**~~（**已完成**）：Android 与桌面共用同一身份/TLS 层，双轨文件路径（`android_fd.rs` SAF/Share）已修复并经真机 + Windows ↔ Android 完整通信验证（2026-12-11）。
 
 ## 9. 风险与回滚
 

@@ -7,18 +7,17 @@
 ## 0. 发布前检查（先于功能验证）
 
 - [x] LICENSE 事项已解决：根目录 `LICENSE`（MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`）已落盘，上游归属与第三方声明见 `THIRD_PARTY_NOTICES.md`（见 `docs/LICENSE_STATUS.md`）。**不再是发布阻断项。**
-- [ ] `cargo audit` 无高危告警（S6 改了 `Cargo.toml`：x509-parser 提为正式依赖、reqwest 切 rustls-tls；CI 或本地安装 `cargo-audit` 后执行）。
-- [ ] `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处版本一致（当前 `0.2.0-beta.3`，Android `versionCode=2`），与拟发布 tag（如 `v0.2.0-beta.3`）一致。
+- [x] `cargo audit` 通过（beta.4 复核：quinn/webpki-roots/rustix 已兼容升级消除，剩余 6 条例外见 `docs/AUDIT_EXCEPTIONS.md`；`build.yml`/`release.yml` 同口径）。
+- [ ] `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处版本一致（当前 `0.2.0-beta.4`，Android `versionCode=3`），与拟发布 tag（如 `v0.2.0-beta.4`）一致。
 - [ ] `docs/PROGRESS.md` 状态与实际一致；工作流中的维护者备忘已核对。
 
 ## 1. Windows ARM64 真机验证（本机为 Windows on ARM64，可原生验证）
 
-安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.3_arm64-setup.exe`
-与 `.../msi/LANChat-Next_0.2.0-beta.3_arm64_en-US.msi`。安装后在隔离局域网用两台设备验证：
+安装包：`src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/LANChat-Next_0.2.0-beta.4_arm64-setup.exe`（beta.4 发布门槛为 NSIS；MSI 不在门槛内）。安装后在隔离局域网用两台设备验证：
 
 | # | 项目 | 验证点 | 结果 |
 |---|---|---|---|
-| 1 | 启动 | NSIS 与 MSI 各自安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.3` | ☐ |
+| 1 | 启动 | NSIS 安装、首次启动成功、无"Windows 已保护你的电脑"之外的崩溃；版本显示 `0.2.0-beta.4` | ☐ |
 | 2 | WebView2 | 界面完整渲染、无白屏、字体/图标正常（ARM64 WebView2 需为 ARM64 版本） | ☐ |
 | 3 | UDP 发现 | 同一 /24 子网的两台设备互相发现；跨网段/热点网段兜底；关防火墙后仍可发现；30% 模拟丢包下 60s 内不掉线 | ☐ |
 | 4 | 心跳容错 | 单包丢失/乱序不误判离线；连续静默 ≥6s 才置灰；重启对端后自动恢复在线 | ☐ |
@@ -67,10 +66,13 @@ debug keystore 签名一个 x86_64 测试 APK（**绝不使用 release 签名 se
 - 通过顶部"设置/Settings"按钮的 uiautomator bounds 点击尝试打开设置面板，
   断言"保存/Save"与端口/下载路径/自动下载字段出现；若辅助功能未暴露该控件，
   明确打印 `SMOKE MANUAL` 并转人工，不伪造通过；
-- 抓启动阶段与最终 `logcat -d`，按大小写不敏感扫描致命模式清单
-  （`FATAL EXCEPTION`、`AndroidRuntime`、`java.lang.`、`kotlin.`、
-  `UnsatisfiedLinkError`、`PANIC`/`panicked at`/`Rust panic`、`F DEBUG`、
-  `signal 11`/`SIGSEGV`/`SIGABRT`/`libc: Fatal signal`、`abort()`），命中即失败；
+- 抓启动阶段与最终 `logcat -d`，按大小写不敏感扫描高置信度致命模式清单
+  （`FATAL EXCEPTION`、`E AndroidRuntime:`、`UnsatisfiedLinkError`、
+  `panicked at`/`thread 'main' panicked`/`Rust panic`、`F DEBUG`、
+  `libc: Fatal signal`/`SIGSEGV`/`SIGABRT`/`abort()`，以及本应用自身
+  `ANR in com.lanchat.next`），命中即失败；dump 前若出现指向启动器/System UI
+  （非本应用）的系统 ANR 对话框，脚本点「Wait」关闭后继续断言——本应用
+  自身 ANR 绝不关闭，仍由断言失败阻断（Release run 48706525490 实测根因）；
 - 失败时保存 logcat、uiautomator dump 与 `screencap` 截图，全部作为
   `android-runtime-smoke` CI artifact（`if: always()`）上传。
 
@@ -82,7 +84,9 @@ debug keystore 签名一个 x86_64 测试 APK（**绝不使用 release 签名 se
 - **真实 LAN 点到点发现与传输**：UDP 发现、心跳、WS 认证、大文件/断点续传
   需要两台以上真实设备在同一局域网内验证；
 - **SAF / Share Intent**：文件选择器与系统分享走真实存储权限，模拟器不能替代；
-- 因此本节原有的真机安装、SAF/Share Intent 收发条目仍为发布前必做项。
+- 维护者已于 2026-12-11 确认 Windows ARM64 真机安装/运行正常、Android ARM64
+  真机运行正常、Windows ↔ Android 完整通信测试通过；本节条目自 beta.4 起
+  转为历史记录，不再重复要求验证。后续版本如改动传输/身份层，按本节逐项复测。
 
 ### 4.2 一加 13T 真机操作（可复制的 PowerShell 命令）
 
@@ -102,8 +106,9 @@ adb shell monkey -p com.lanchat.next -c android.intent.category.LAUNCHER 1
 Start-Sleep -Seconds 8
 adb logcat -d -v threadtime | Select-String -Pattern 'lanchat|AndroidRuntime|FATAL|panic|PANIC|SIGSEGV|SIGABRT|F DEBUG' | Select-Object -Last 120
 
-# 2) 覆盖安装 beta.3（保留应用数据：-r 不卸载、不清数据；应用标识不变，可覆盖）
-adb install -r LANChat-Next_0.2.0-beta.3_arm64.apk
+# 2) 安装 beta.4（签名密钥已轮换：不可覆盖 beta.1-beta.3，须先卸载旧版；
+#    下方命令适用于 beta.4 之后的同签名覆盖升级）
+adb install -r LANChat-Next_0.2.0-beta.4_arm64.apk
 
 # 3) 启动 + 进程存活 + 界面状态
 adb logcat -c
@@ -142,9 +147,9 @@ adb pull /sdcard/lanchat-fail.png .\lanchat-fail.png
 ## 5. 产物完整性（每个 Release 都要做）
 
 - [ ] `dist/` 下每个产物都有对应 `SHA256SUMS.txt` 条目，且 `sha256sum -c SHA256SUMS.txt` 通过。
-- [ ] `bom-*.json`（CycloneDX SBOM）齐全，随 Release 一并上传。
-- [ ] Release 草稿正文贴出校验和清单与校验方法；确认 `draft: true`，人工核对后再点发布。
-- [ ] 代码签名状态说明：本工作流产物**未做代码签名**，Windows SmartScreen 会提示，Release 正文已注明。
+- [ ] Android 产物的 `APKSIGNER_VERIFY.txt` 证书 SHA-256 与 `docs/ANDROID_SIGNING.md` 当前指纹一致（beta.4 起 `0473ad75…a4ba`）；不一致即签名异常，阻断分发。
+- [ ] Release 正文由 `release.yml` 自动生成（非草稿）：校验和清单、签名状态、真机验证结论与已知限制均已按当前版本核对。
+- [ ] 代码签名状态说明：Windows 安装包**未做代码签名**，SmartScreen 会提示，Release 正文已注明；Android APK 使用发布密钥签名。
 
 ## 6. 发布后
 

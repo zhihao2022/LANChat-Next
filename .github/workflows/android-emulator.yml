@@ -102,6 +102,16 @@ jobs:
             cargo tauri android init
           fi
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties', 'src-tauri/gen/android/app/build.gradle.kts', 'src-tauri/gen/android/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       # x86_64 测试 APK：与 release 的 aarch64 互不干扰，留在工作区但不上传发布。
       # Gradle 会从 Maven Central 拉取 Kotlin 2.0.21 等依赖；共享 Runner 偶发 429
       # Too Many Requests。Rust 编译结果已缓存，重试只需重跑 Gradle 解析，故加

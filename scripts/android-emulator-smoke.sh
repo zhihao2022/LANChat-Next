@@ -42,6 +42,9 @@ mkdir -p "$ART"
 # 不要删除整类检查。
 # ---------------------------------------------------------------------------
 FATAL_PATTERN='FATAL EXCEPTION|E AndroidRuntime:|UnsatisfiedLinkError|panicked at|thread .main. panicked|Rust panic|F DEBUG|libc: Fatal signal|SIGSEGV|SIGABRT|abort\(\)'
+# 本应用自身 ANR 同视为致命：进程存活但主线程不响应是真实缺陷，必须失败。
+# 启动器/System UI 的 ANR 不在此列，由 dismiss_system_anr 做环境性处置。
+FATAL_PATTERN="${FATAL_PATTERN}|ANR in ${PKG//./\\.}"
 
 info() { echo "[smoke] $*"; }
 pass() { echo "SMOKE PASS: $*"; }
@@ -152,6 +155,55 @@ dump_ui() {
     sleep 2
   done
   return 1
+}
+
+# 系统 ANR 对话框（Pixel Launcher / System UI）环境性干扰处置。
+# 实测（Release run 48706525490）：应用启动抢焦点瞬间，launcher 因输入分发
+# 超时 ANR（logcat: "ANR in com.google.android.apps.nexuslauncher ... Application
+# does not have a focused window"），系统模态对话框使 uiautomator 只返回顶层
+# 窗口层级（package=android），掩盖已渲染的应用 UI——截图证实对话框之后应用
+# 界面完好且 logcat 无本应用崩溃。仅当 "isn't responding" 文案指向非本应用时
+# 点 "Wait" 关闭（不杀任何进程）；文案指向 LANChat 时保持原样，真实应用 ANR
+# 必须由后续断言失败。关闭只是恢复被遮挡的观察条件，不跳过、不放宽任何断言。
+ANR_DISMISS_BUDGET=3
+dismiss_system_anr() {
+  local attempts=0 line="" bounds="" responding=""
+  local x1="" y1="" x2="" y2="" cx=0 cy=0
+  while [ "$ANR_DISMISS_BUDGET" -gt 0 ] && [ "$attempts" -lt 3 ]; do
+    attempts=$((attempts + 1))
+    if ! dump_ui "$ART/uiautomator-anr-check.xml"; then
+      return 0
+    fi
+    responding=""
+    if responding="$(grep -oE 'text="[^"]*(isn.t responding|not responding)[^"]*"' "$ART/uiautomator-anr-check.xml" | sed -n '1p')"; then :; fi
+    if [ -z "$responding" ]; then
+      return 0
+    fi
+    if printf '%s' "$responding" | grep -qi 'lanchat'; then
+      info "ANR dialog names this app ($responding); NOT dismissing - leaving it to fail assertions"
+      return 0
+    fi
+    line=""
+    if line="$(grep -oE '<node[^>]*text="(Wait|等待)"[^>]*>' "$ART/uiautomator-anr-check.xml" | sed -n '1p')"; then :; fi
+    if [ -z "$line" ]; then
+      return 0
+    fi
+    bounds=""
+    if bounds="$(printf '%s\n' "$line" | grep -oE 'bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | sed -n '1p')"; then :; fi
+    if [ -z "$bounds" ]; then
+      return 0
+    fi
+    x1="$(printf '%s\n' "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\1/')"
+    y1="$(printf '%s\n' "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\2/')"
+    x2="$(printf '%s\n' "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\3/')"
+    y2="$(printf '%s\n' "$bounds" | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\4/')"
+    cx=$(( (x1 + x2) / 2 )); cy=$(( (y1 + y2) / 2 ))
+    ANR_DISMISS_BUDGET=$((ANR_DISMISS_BUDGET - 1))
+    info "ENVIRONMENTAL: system ANR dialog covering UI ($responding); tapping Wait at ($cx,$cy) (dismissals left: $ANR_DISMISS_BUDGET)"
+    adb shell input tap "$cx" "$cy"
+    sleep 2
+  done
+  return 0
 }
 
 launch_app() {
@@ -270,8 +322,11 @@ pass "process stayed alive for ${ALIVE_SECONDS}s after launch"
 #      zh: 设置 / 添加 / 主题      en: Settings / Add / Theme
 # ---------------------------------------------------------------------------
 # 存活窗口刚结束时 GMS 连带 kill 可能已把应用打回后台（曾致 UI dump 抓到
-# launcher）。dump 前确保应用在前台；真实崩溃仍由下述断言失败阻断。
+# launcher）；launcher 自身 ANR 的系统模态对话框也会遮挡 UI 层级（run
+# 48706525490 实测）。dump 前依次确保前台、关闭非本应用的系统对话框；
+# 真实崩溃仍由下述断言失败阻断。
 ensure_foreground "main UI dump"
+dismiss_system_anr
 if ! dump_ui "$ART/uiautomator-main.xml"; then
   fail "uiautomator dump failed after 3 retries"
 fi
@@ -309,8 +364,10 @@ pass "force-stop + relaunch succeeded (pid $PID2 alive)"
 #    ui.js initSettings() 点击后显示 #settings-panel）。用 uiautomator bounds 定位
 #    并点击，再断言设置面板出现。若辅助功能未暴露该控件，按需求记为 MANUAL。
 # ---------------------------------------------------------------------------
-# 退出/重启之后再次确保前台，避免 GMS 连带 kill 在重启窗口内把应用打回后台。
+# 退出/重启之后再次确保前台，并清掉可能遮挡 dump 的系统 ANR 对话框，
+# 避免 GMS 连带 kill / 启动器 ANR 在重启窗口内把应用打回后台或遮挡 UI。
 ensure_foreground "settings panel"
+dismiss_system_anr
 # 重新 dump 主界面，确保用于定位设置按钮的 bounds 来自当前前台状态。
 if ! dump_ui "$ART/uiautomator-main.xml"; then
   fail "uiautomator dump failed before settings interaction"
