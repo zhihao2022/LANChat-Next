@@ -6,6 +6,7 @@
 # Android / Linux / MSI 不作为首版发布门槛：
 #   - Android 见 android.yml（仅手动触发）
 #   - Linux / MSI 暂不纳入矩阵，待首版稳定后再加回
+#   - 例外：signaling-linux 单独构建 Linux x64 信令服务二进制（无 tauri 依赖），见文末 job
 #
 # 约定：
 #   - 前端无构建步骤。`src-tauri/tauri.conf.json` 里 `build.frontendDist = "../src"`，
@@ -70,6 +71,10 @@ jobs:
       - name: Unit tests (desktop feature)
         working-directory: src-tauri
         run: cargo test --all-targets --features desktop
+
+      - name: Check signaling server binary
+        working-directory: src-tauri
+        run: cargo check --bin lanchat-signaling --no-default-features --features signaling
 
   audit:
     name: dependency audit
@@ -143,6 +148,11 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release --bin lanchat-web --features web --no-default-features --target ${{ matrix.target }}
 
+      # signaling 只做连接协调、不含 webrtc/ring 客户端栈，无需 clang；与 lanchat-web 同口径构建。
+      - name: Build signaling server binary
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-signaling --features signaling --no-default-features --target ${{ matrix.target }}
+
       - name: Package Windows NSIS installer
         working-directory: src-tauri
         run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
@@ -154,6 +164,7 @@ jobs:
           $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
           Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
           Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-web.exe" -Destination dist -Force
+          Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-signaling.exe" -Destination dist -Force
           Copy-Item -Path "THIRD_PARTY_NOTICES.md" -Destination dist -Force
           Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
@@ -174,6 +185,49 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: lanchat-next-${{ matrix.id }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # signaling 是独立轻量服务（无 tauri/webrtc 依赖），单独出 Linux x64 产物供公网部署；
+  # 不纳入桌面发布矩阵，仅作为可下载的服务器二进制（与 windows-latest 的 .exe 并列）。
+  signaling-linux:
+    name: signaling (linux x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: signaling-linux
+
+      # 无 --target：runner 本机即 x86_64-unknown-linux-gnu，产物落在 target/release/。
+      - name: Build signaling server binary (Linux x64)
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-signaling --features signaling --no-default-features
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp src-tauri/target/release/lanchat-signaling dist/
+          ls -l dist
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum lanchat-signaling > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanchat-signaling-linux-x64
           path: dist/
           if-no-files-found: error
           retention-days: 14

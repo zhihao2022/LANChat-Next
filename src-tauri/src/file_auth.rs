@@ -83,12 +83,19 @@ pub async fn authorize(
         .get_all_peers()
         .iter()
         .find(|p| p.id == did)
-        .map(|p| p.addr.clone())
-        .ok_or(AuthError::UnknownPeer)?;
-    let ip: IpAddr = addr
-        .parse::<std::net::SocketAddr>()
-        .map(|sa| sa.ip())
-        .map_err(|_| AuthError::UnknownPeer)?;
+        .map(|p| p.addr.clone());
+    // P2P-only 设备无 LAN 地址：已认证 DID + 已连通 P2P 会话即来源可信，
+    // 返回回环占位 IP（调用方仅用于日志/溯源，不作拨号目标）。
+    let p2p_connected = crate::transport::is_connected_global(did);
+    let ip: IpAddr = match addr {
+        Some(a) => match a.parse::<std::net::SocketAddr>() {
+            Ok(sa) => sa.ip(),
+            Err(_) if p2p_connected => IpAddr::from([127, 0, 0, 1]),
+            Err(_) => return Err(AuthError::UnknownPeer),
+        },
+        None if p2p_connected => IpAddr::from([127, 0, 0, 1]),
+        None => return Err(AuthError::UnknownPeer),
+    };
 
     // 3) 速率限制。
     if !allow_rate(did) {

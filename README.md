@@ -1,6 +1,6 @@
 # LANChat-Next
 
-LANChat-Next is a local-area-network (LAN) chat and file-transfer application with no registration and no central server: devices on the same network discover each other automatically and communicate directly. This is version `0.2.0-beta.7` (application ID `com.lanchat.next`), an independent release forked from [cap153/LANChat](https://github.com/cap153/LANChat).
+LANChat-Next is a local-area-network (LAN) chat and file-transfer application with no registration and no central server: devices on the same network discover each other automatically and communicate directly. This is version `0.3.0-beta.1` (application ID `com.lanchat.next`), an independent release forked from [cap153/LANChat](https://github.com/cap153/LANChat).
 
 > Beta pre-release — please read [Known Limitations](#known-limitations) before use.
 
@@ -15,17 +15,27 @@ LANChat-Next is a local-area-network (LAN) chat and file-transfer application wi
 
 Peer-to-peer transport encryption is provided by TLS. This is not an audited or guaranteed-secure system: treat LAN peers as untrusted until you have confirmed their identity.
 
+## Cross-Network P2P (new in 0.3.0)
+
+Devices on **different networks** (e.g. two offices, each behind its own carrier NAT) can connect directly with WebRTC data channels — no TURN relay and no message/file relay: if a direct path cannot be established, the connection fails instead of being relayed.
+
+- P2P is **off by default**. Enable it in Settings → P2P, configure a signaling server (`wss://…`) and optionally STUN servers (`stun:…`; TURN addresses are rejected). Deploy the included `lanchat-signaling` server (Linux/Windows binaries in the release assets; see [docs/P2P_DEPLOYMENT.md](docs/P2P_DEPLOYMENT.md)) or point it at a server you trust — signaling only coordinates connection setup (signed SDP/ICE exchange) and never carries chat or file content.
+- To add a cross-network device: on one device open the P2P panel and generate an invite, copy it to the other device, and import it there. Compare the device fingerprint out-of-band (e.g. read it aloud) and confirm trust in the chat header — importing an invite alone never grants file-transfer rights.
+- The device list and chat header show the actual path: `LAN` or `P2P`, with the failure reason when a P2P connection cannot be established. LAN remains preferred whenever both paths work.
+- Limitations: direct-only means some NAT combinations (e.g. symmetric-to-symmetric, strict CGNAT) will fail — there is intentionally no TURN fallback. Keep the Android app in the foreground for P2P connections (Android may suspend background networking). Local two-instance tests verify the protocol and business paths; real dual-SIM carrier-NAT traversal is not yet field-verified — see [docs/P2P_DESIGN.md](docs/P2P_DESIGN.md).
+
 ## Supported Platforms and Downloads
 
 Download only from the official GitHub Releases page:
-<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.7>
+<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.3.0-beta.1>
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
-| Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
-| Android ARM64 | `LANChat-Next_0.2.0-beta.7_arm64.apk` | Signed with the project release key; package name `com.lanchat.next` (uninstall beta.1–beta.3 first) |
+| Windows x64 | `LANChat-Next_0.3.0-beta.1_x64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
+| Windows ARM64 | `LANChat-Next_0.3.0-beta.1_arm64-setup.exe` | NSIS installer, CI-built, unsigned (SmartScreen warning expected) |
+| Android ARM64 | `LANChat-Next_0.3.0-beta.1_arm64.apk` | Signed with the project release key; package name `com.lanchat.next` (uninstall beta.1–beta.3 first) |
 | Standalone Web server | `lanchat-web` (Axum) | Runs on a server or headless host, accessed from a browser; see the browser limitation below |
+| Signaling server | `lanchat-signaling` (Axum) | Optional coordinator for cross-network P2P only; serves no chat/file data. See [docs/P2P_DEPLOYMENT.md](docs/P2P_DEPLOYMENT.md) |
 | Linux desktop | Build scripts and configuration retained | Not a release target for this version |
 
 ## Quick Start
@@ -33,13 +43,13 @@ Download only from the official GitHub Releases page:
 1. Download the artifact for your platform from the official Releases page (link above), then check its SHA-256 against `SHA256SUMS.txt`:
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.7_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.3.0-beta.1_x64-setup.exe
    ```
 
 2. Install it. On Windows, run the NSIS installer and choose "More info" → "Run anyway" when SmartScreen warns. On Android, install the APK with:
 
    ```bash
-   adb install LANChat-Next_0.2.0-beta.7_arm64.apk
+   adb install LANChat-Next_0.3.0-beta.1_arm64.apk
    ```
 
    You can also copy the APK to the phone and open it there, allowing installation from unknown sources.

@@ -75,6 +75,8 @@ pub struct AppState {
     pub internal_did_key: [u8; 32],
     /// 设备身份（供 WS 首包签名）。
     pub identity: Arc<Identity>,
+    /// 传输管理（LAN 优先 / P2P 兜底）。
+    pub transport: Arc<crate::transport::TransportManager>,
     /// S6：true 表示此 AppState 服务于经 mTLS 的对等端口，
     /// 只允许 peer_router 的路由，且 WS 必须走签名认证。
     pub peer_mode: bool,
@@ -147,6 +149,43 @@ pub async fn start_server(
         k
     };
 
+    // P2P 传输管理：mTLS acceptor 与内部对等地址在此就绪后构造，
+    // 全局注册供 commands/messaging 等无 AppState 的路径使用。
+    let internal_port_early = port.saturating_add(2);
+    let acceptor_early = {
+        let cfg = match crate::tls::make_server_config(&identity) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[Web Server] 构造 mTLS 配置失败: {}", e);
+                return;
+            }
+        };
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+    };
+    let emit_ws = ws_broadcast.clone();
+    #[cfg(feature = "desktop")]
+    let emit_app = app_handle.clone();
+    let emit: Arc<dyn Fn(serde_json::Value) + Send + Sync> = Arc::new(move |v| {
+        #[cfg(feature = "desktop")]
+        if let Some(h) = &emit_app {
+            use tauri::Emitter as _;
+            let _ = h.emit("p2p-status-changed", v.clone());
+        }
+        let _ = emit_ws.send(v.to_string());
+    });
+    let transport = Arc::new(crate::transport::TransportManager::new(
+        identity.clone(),
+        pool.clone(),
+        peer_manager.clone(),
+        crate::transport::TransportContext {
+            internal_did_key,
+            tls_acceptor: acceptor_early.clone(),
+            upstream: format!("127.0.0.1:{}", internal_port_early),
+            emit,
+        },
+    ));
+    let _ = crate::transport::set_global(transport.clone());
+
     let state = Arc::new(AppState {
         pool,
         peer_manager,
@@ -157,6 +196,7 @@ pub async fn start_server(
         ws_nonces: Arc::new(ReplayCache::new()),
         internal_did_key,
         identity: identity.clone(),
+        transport: transport.clone(),
         peer_mode: false,
         #[cfg(feature = "desktop")]
         app_handle,
@@ -203,6 +243,14 @@ pub async fn start_server(
         .route("/api/request_file", post(request_file_http))
         .route("/api/peer_trust", post(peer_trust_http))
         .route("/api/confirm_peer", post(confirm_peer_http))
+        .route("/api/p2p_settings", get(get_p2p_settings_http))
+        .route("/api/p2p_settings", post(update_p2p_settings_http))
+        .route("/api/p2p_statuses", get(get_p2p_statuses_http))
+        .route("/api/p2p_create_invite", post(create_p2p_invite_http))
+        .route("/api/p2p_import_invite", post(import_p2p_invite_http))
+        .route("/api/p2p_connect", post(p2p_connect_http))
+        .route("/api/p2p_disconnect", post(p2p_disconnect_http))
+        .route("/api/p2p_remove", post(p2p_remove_http))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             ui_auth_middleware,
@@ -259,14 +307,8 @@ pub async fn start_server(
         };
 
     let tls_port = port.saturating_add(1);
-    let server_config = match crate::tls::make_server_config(&identity) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[Web Server] 构造 mTLS 配置失败: {}", e);
-            return;
-        }
-    };
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+    // acceptor 复用启动期为 P2P 构造的那一份（同一 ServerConfig）。
+    let acceptor = acceptor_early;
 
     println!(
         "[Web Server] UI 127.0.0.1:{} | mTLS 0.0.0.0:{} | 内部对等 127.0.0.1:{}",
@@ -278,6 +320,12 @@ pub async fn start_server(
     let tls_bind = format!("0.0.0.0:{}", tls_port);
     let tls_upstream = format!("127.0.0.1:{}", internal_port);
     let proxy = crate::tls_proxy::run(&tls_bind, &tls_upstream, acceptor, state.internal_did_key);
+
+    // P2P 传输层初始化（建表/设置/信令/保活），不阻塞服务启动路径失败面。
+    {
+        let t = transport.clone();
+        tokio::spawn(async move { t.init().await });
+    }
 
     let (ui_res, peer_res, proxy_res) = tokio::join!(ui_service, peer_service, proxy);
     if let Err(e) = ui_res {
@@ -718,6 +766,119 @@ async fn confirm_peer_http(
     }
 }
 
+#[derive(Deserialize)]
+struct P2pSettingsRequest {
+    enabled: bool,
+    signaling_url: String,
+    /// 逗号分隔的 STUN 地址（空字符串表示无）。
+    #[serde(default)]
+    stun_urls: String,
+    #[serde(default = "default_p2p_mode")]
+    mode: String,
+    #[serde(default)]
+    allow_loopback: bool,
+}
+
+fn default_p2p_mode() -> String {
+    "auto".to_string()
+}
+
+#[derive(Deserialize)]
+struct P2pInviteRequest {
+    #[serde(default)]
+    intended_did: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct P2pImportRequest {
+    invite: String,
+}
+
+async fn get_p2p_settings_http(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.transport.settings()).into_response()
+}
+
+async fn update_p2p_settings_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<P2pSettingsRequest>,
+) -> impl IntoResponse {
+    let settings = crate::transport::P2pSettings {
+        enabled: payload.enabled,
+        signaling_url: payload.signaling_url.trim().to_string(),
+        stun_urls: payload
+            .stun_urls
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        mode: if payload.mode == "force_p2p" {
+            "force_p2p".to_string()
+        } else {
+            "auto".to_string()
+        },
+        allow_loopback: payload.allow_loopback,
+    };
+    match state.transport.update_settings(settings).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn get_p2p_statuses_http(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.transport.list_statuses().await).into_response()
+}
+
+async fn create_p2p_invite_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<P2pInviteRequest>,
+) -> impl IntoResponse {
+    match state.transport.create_invite(payload.intended_did).await {
+        Ok(invite) => Json(serde_json::json!({"invite": invite})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn import_p2p_invite_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<P2pImportRequest>,
+) -> impl IntoResponse {
+    match state.transport.import_invite(&payload.invite).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn p2p_connect_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PeerIdRequest>,
+) -> impl IntoResponse {
+    // connect 为异步发起：立即返回已受理，会话结果经状态轮询可见。
+    match state.transport.connect_peer(&payload.peer_id).await {
+        Ok(()) => Json(serde_json::json!({"success": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn p2p_disconnect_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PeerIdRequest>,
+) -> impl IntoResponse {
+    match state.transport.disconnect_peer(&payload.peer_id).await {
+        Ok(()) => Json(serde_json::json!({"success": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
+async fn p2p_remove_http(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<PeerIdRequest>,
+) -> impl IntoResponse {
+    match state.transport.remove_peer(&payload.peer_id).await {
+        Ok(()) => Json(serde_json::json!({"success": true})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: e })).into_response(),
+    }
+}
+
 /// 文件传输信任门禁（UI 面发起 offer/request 时用）：只有 Trusted 放行。
 async fn peer_is_trusted_for_file(pool: &Pool<Sqlite>, peer_id: &str) -> bool {
     matches!(
@@ -736,13 +897,27 @@ fn resolve_peer_target(
 ) -> Option<(String, String)> {
     let peers = state.peer_manager.get_all_peers();
     if let Some(pid) = peer_id {
-        let p = peers.iter().find(|p| p.id == pid)?;
-        if p.addr.is_empty() {
-            return None;
+        if let Some(p) = peers.iter().find(|p| p.id == pid) {
+            // LAN 优先、P2P 桥兜底（transport 解析；桥地址不落入 peer 记录）。
+            let resolved = state.transport.effective_addr(pid, &p.addr);
+            if resolved.is_empty() {
+                return None;
+            }
+            return Some((resolved, p.id.clone()));
         }
-        return Some((p.addr.clone(), p.id.clone()));
+        // peer 不在内存表但有已连通 P2P 会话（导入后保活）时以桥地址解析。
+        if let Some(bridge) = state.transport.bridge_addr_for(pid) {
+            return Some((bridge, pid.to_string()));
+        }
+        return None;
     }
-    let p = peers.iter().find(|p| p.addr == supplied_addr)?;
+    // 无 peer_id 的旧路径：空地址不得匹配（防任意 addr="" peer 被误命中）。
+    if supplied_addr.is_empty() {
+        return None;
+    }
+    let p = peers
+        .iter()
+        .find(|p| !p.addr.is_empty() && p.addr == supplied_addr)?;
     Some((p.addr.clone(), p.id.clone()))
 }
 
@@ -886,16 +1061,18 @@ async fn start_send_http(
         }
     };
 
-    // 用已认证 DID 反查可信来源地址（唯一合法地址来源）。
-    let receiver_addr = match state
-        .peer_manager
-        .get_all_peers()
-        .iter()
-        .find(|p| p.id == did)
-        .map(|p| p.addr.clone())
-    {
-        Some(a) => a,
-        None => {
+    // 用已认证 DID 反查可信来源地址（唯一合法地址来源）；P2P-only 设备
+    // 无 LAN 地址时经 transport 解析桥地址，仍不出本机可信记录之外。
+    let receiver_addr = {
+        let fallback = state
+            .peer_manager
+            .get_all_peers()
+            .iter()
+            .find(|p| p.id == did)
+            .map(|p| p.addr.clone())
+            .unwrap_or_default();
+        let resolved = state.transport.effective_addr(&did, &fallback);
+        if resolved.is_empty() {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
@@ -904,6 +1081,7 @@ async fn start_send_http(
             )
                 .into_response();
         }
+        resolved
     };
 
     println!(
@@ -1549,15 +1727,18 @@ async fn send_message_http(
     if let Some(p) = peers.iter().find(|p| p.id == payload.peer_id) {
         if !p.is_offline {
             is_online = true;
-            // 发现 IP 不一致，强行改写前端的请求载荷！
-            if p.addr != payload.peer_addr {
-                println!(
-                    "[Web Server] 🛡️ 拦截到过期 Web 请求 IP，后端强行纠正: {} -> {}",
-                    payload.peer_addr, p.addr
-                );
-                payload.peer_addr = p.addr.clone();
+            // 后端地址二次校验：LAN 优先，无健康 LAN 时走 P2P 桥。
+            let resolved = state.transport.effective_addr(&payload.peer_id, &p.addr);
+            if resolved != payload.peer_addr {
+                payload.peer_addr = resolved;
             }
         }
+    }
+    if !is_online && state.transport.is_connected(&payload.peer_id) {
+        is_online = true;
+        payload.peer_addr = state
+            .transport
+            .effective_addr(&payload.peer_id, &payload.peer_addr);
     }
 
     if is_online {
@@ -1935,14 +2116,17 @@ async fn handle_websocket(
                                 "msg_type": "file_accept",
                                 "sender_msg_id": sender_msg_id,
                             });
-                            // 需要知道对方的地址来回复，用 from_id 查找 peer
-                            let peer_addr = state
+                            // 需要知道对方的地址来回复，用 from_id 查找 peer（P2P 桥兜底）
+                            let peer_fallback = state
                                 .peer_manager
                                 .get_all_peers()
                                 .iter()
                                 .find(|p| p.id == from_id)
-                                .map(|p| p.addr.clone());
-                            if let Some(addr) = peer_addr {
+                                .map(|p| p.addr.clone())
+                                .unwrap_or_default();
+                            let peer_addr = state.transport.effective_addr(from_id, &peer_fallback);
+                            if !peer_addr.is_empty() {
+                                let addr = peer_addr;
                                 let _ = crate::network::messaging::send_json_via_ws(
                                     &addr,
                                     &accept.to_string(),
@@ -2025,14 +2209,17 @@ async fn handle_websocket(
                             sender_msg_id, from_id
                         );
 
-                        // 从 peer manager 查找对方地址
-                        let receiver_addr = state
-                            .peer_manager
-                            .get_all_peers()
-                            .iter()
-                            .find(|p| p.id == from_id)
-                            .map(|p| p.addr.clone())
-                            .unwrap_or_default();
+                        // 从 peer manager 查找对方地址（P2P-only 时经桥解析）
+                        let receiver_addr = {
+                            let fallback = state
+                                .peer_manager
+                                .get_all_peers()
+                                .iter()
+                                .find(|p| p.id == from_id)
+                                .map(|p| p.addr.clone())
+                                .unwrap_or_default();
+                            state.transport.effective_addr(from_id, &fallback)
+                        };
 
                         if receiver_addr.is_empty() {
                             eprintln!("[WebSocket] file_request: 找不到对方地址");
@@ -4281,6 +4468,14 @@ async fn delete_user_http(
         }
     };
 
+    // P2P 清理（与桌面 delete_user_complete 对齐）：关会话、删跨网络设备记录，
+    // 防保活复活已删联系人、防 auto_reconnect 在重启后重连已删设备。
+    crate::transport::close_session_for(&payload.peer_id);
+    let _ = sqlx::query("DELETE FROM p2p_peers WHERE did = ?")
+        .bind(&payload.peer_id)
+        .execute(&state.pool)
+        .await;
+
     match crate::db::delete_user_and_history(&state.pool, &my_id, &payload.peer_id).await {
         Ok(_) => {
             // 同步删除 Web Server 内存中的用户状态，防止轮询再次下发
@@ -4637,16 +4832,32 @@ mod transfer_integrity_tests {
         );
 
         let (tx, _rx) = broadcast::channel(64);
+        let identity_arc = Arc::new(identity);
+        let pm_arc = Arc::new(pm);
+        let transport = Arc::new(crate::transport::TransportManager::new(
+            identity_arc.clone(),
+            pool.clone(),
+            pm_arc.clone(),
+            crate::transport::TransportContext {
+                internal_did_key: [7u8; 32],
+                tls_acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(
+                    crate::tls::make_server_config(&identity_arc).expect("测试 TLS 配置"),
+                )),
+                upstream: "127.0.0.1:1".to_string(),
+                emit: Arc::new(|_| {}),
+            },
+        ));
         let state = AppState {
             pool: pool.clone(),
-            peer_manager: Arc::new(pm),
+            peer_manager: pm_arc,
             media_token: String::new(),
             ws_broadcast: tx,
             session_token: "test-session-token".to_string(),
             lan_web_enabled: false,
             ws_nonces: Arc::new(ReplayCache::new()),
             internal_did_key: [7u8; 32],
-            identity: Arc::new(identity),
+            identity: identity_arc,
+            transport,
             peer_mode: true,
             #[cfg(feature = "desktop")]
             app_handle: None,

@@ -53,6 +53,20 @@ pub fn set_pin(addr: &str, device_id: &str) {
     }
 }
 
+/// 移除某个地址的 pin（P2P 回环桥地址是临时分配的，会话结束必须注销，
+/// 防端口被复用后旧 pin 误命中）。
+pub fn remove_pin(addr: &str) {
+    if let Ok(mut table) = pin_table().write() {
+        table.remove(addr);
+    }
+}
+
+/// 期望设备指纹解析：P2P 回环桥地址以传输注册表（addr→DID，当前代次）
+/// 为准，显式 DID 优先于全局 pin 表；其余地址走 pin 表原语义。
+pub fn expected_for_addr(addr: &str) -> Option<String> {
+    crate::transport::bridge_expected_did(addr).or_else(|| get_pin(addr))
+}
+
 /// 读取某个地址已固定的设备指纹。
 pub fn get_pin(addr: &str) -> Option<String> {
     pin_table()
@@ -352,7 +366,7 @@ pub fn make_client_config(
 pub fn https_client_for(peer_addr: &str) -> Result<reqwest::Client, String> {
     let identity = crate::identity::global()
         .ok_or_else(|| "设备身份尚未初始化，无法发起 mTLS 请求".to_string())?;
-    let expected = get_pin(peer_addr);
+    let expected = expected_for_addr(peer_addr);
     let config = make_client_config(identity, expected)?;
     reqwest::Client::builder()
         .use_preconfigured_tls(config)
@@ -373,7 +387,7 @@ pub async fn wss_connect(
 > {
     let identity = crate::identity::global()
         .ok_or_else(|| "设备身份尚未初始化，无法发起 mTLS 连接".to_string())?;
-    let expected = get_pin(peer_addr);
+    let expected = expected_for_addr(peer_addr);
     let config = make_client_config(identity, expected)?;
 
     let tcp = tokio::net::TcpStream::connect(peer_addr)

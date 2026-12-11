@@ -17,6 +17,9 @@ async function renderPage() {
   // 初始化手动添加设备功能
   initAddPeer();
 
+  // 初始化 P2P（跨网络）面板
+  initP2pPanel();
+
   // 初始化语言功能（放在主题前面，确保翻译尽早应用）
   await initLanguage();
 
@@ -36,6 +39,9 @@ async function renderPage() {
       event.payload.name,
       event.payload.addr,
       false,
+      event.payload.transport_type,
+      event.payload.p2p_state,
+      event.payload.p2p_reason,
     );
   });
 
@@ -166,8 +172,16 @@ async function startPeerPolling() {
     const apiPeerIds = new Set(peers.map((p) => p.id));
 
     for (const peer of peers) {
-      // 更新左侧列表 UI
-      addUserToList(peer.id, peer.name, peer.addr, peer.is_offline);
+      // 更新左侧列表 UI（透传传输方式，旧后端无此字段时默认 LAN）
+      addUserToList(
+        peer.id,
+        peer.name,
+        peer.addr,
+        peer.is_offline,
+        peer.transport_type,
+        peer.p2p_state,
+        peer.p2p_reason,
+      );
 
       // 如果该用户正处于聊天窗口中，实时同步他的最新 IP 和名字
       if (window.currentChatPeer && window.currentChatPeer.id === peer.id) {
@@ -182,6 +196,13 @@ async function startPeerPolling() {
           // 顶部标题也改了
           const chatWithName = document.getElementById("chat-with-name");
           if (chatWithName) chatWithName.textContent = peer.name;
+        }
+        // 同步传输方式并刷新聊天头部徽章
+        window.currentChatPeer.transport_type = peer.transport_type || "lan";
+        window.currentChatPeer.p2p_state = peer.p2p_state || "";
+        window.currentChatPeer.p2p_reason = peer.p2p_reason || "";
+        if (typeof refreshPeerTransportBadge === "function") {
+          refreshPeerTransportBadge(window.currentChatPeer);
         }
       }
     }

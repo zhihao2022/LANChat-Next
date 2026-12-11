@@ -175,8 +175,8 @@ jobs:
           cp "$BADGING" dist/AAPT_BADGING.txt
           grep -q "package: name='com.lanchat.next'" "$BADGING" \
             || { echo "ERROR: unexpected package name (expected com.lanchat.next)." >&2; exit 1; }
-          grep -q "versionName='0.2.0-beta.7'" "$BADGING" \
-            || { echo "ERROR: unexpected versionName (expected 0.2.0-beta.7)." >&2; exit 1; }
+          grep -q "versionName='0.3.0-beta.1'" "$BADGING" \
+            || { echo "ERROR: unexpected versionName (expected 0.3.0-beta.1)." >&2; exit 1; }
           grep -q "native-code: 'arm64-v8a'" "$BADGING" \
             || { echo "ERROR: native-code arm64-v8a not found." >&2; exit 1; }
           echo "APK metadata check: OK"
@@ -186,7 +186,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           test -s lanchat-aarch64.apk || { echo "ERROR: signed APK missing; nothing to stage." >&2; exit 1; }
-          cp lanchat-aarch64.apk "dist/LANChat-Next_0.2.0-beta.7_arm64.apk"
+          cp lanchat-aarch64.apk "dist/LANChat-Next_0.3.0-beta.1_arm64.apk"
           cd dist
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
             | sort | xargs -r sha256sum > SHA256SUMS.txt

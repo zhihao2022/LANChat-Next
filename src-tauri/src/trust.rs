@@ -278,6 +278,8 @@ pub async fn observe(
                             .bind(peer_id)
                             .execute(pool)
                             .await;
+                            // 换钥即撤销：同步关闭 P2P 会话（与 mark_revoked 钩子对齐）。
+                            crate::transport::close_session_for(peer_id);
                             ObserveOutcome::KeyChanged { previous }
                         }
                         _ => ObserveOutcome::Failed(format!("写入 peer_identity 失败: {e}")),
@@ -299,6 +301,10 @@ pub async fn observe(
                 .bind(peer_id)
                 .execute(pool)
                 .await;
+                if res.is_ok() {
+                    // 换钥即撤销：同步关闭 P2P 会话（与 mark_revoked 钩子对齐）。
+                    crate::transport::close_session_for(peer_id);
+                }
                 return match res {
                     Ok(_) => ObserveOutcome::KeyChanged { previous },
                     Err(e) => ObserveOutcome::Failed(format!("标记 revoked 失败: {e}")),
@@ -363,6 +369,8 @@ pub async fn mark_revoked(pool: &Pool<Sqlite>, peer_id: &str, reason: &str) -> R
     .execute(pool)
     .await
     .map_err(|e| format!("撤销信任失败: {e}"))?;
+    // 撤销即关闭该设备可能存在的 P2P 会话（新通道另有 DB 复核兜底）。
+    crate::transport::close_session_for(peer_id);
     Ok(())
 }
 

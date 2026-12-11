@@ -1,7 +1,7 @@
 # LANChat-Next —— 预发布（tag 触发）
 #
 # 触发方式：
-#   - push 形如 v0.2.0-beta.7 的 tag
+#   - push 形如 v0.3.0-beta.1 的 tag
 #   - 或 workflow_dispatch（指定已存在的 tag；留空则只构建、不发布）
 #
 # 发布门槛：Rust 回归测试（fmt/clippy/test）+ 依赖审计通过 + Windows x64 / ARM64 NSIS
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已存在的 tag（例如 v0.2.0-beta.7）。留空则只构建、不发布 Release。'
+        description: '已存在的 tag（例如 v0.3.0-beta.1）。留空则只构建、不发布 Release。'
         required: false
         type: string
 
@@ -83,6 +83,10 @@ jobs:
       - name: Unit tests (desktop feature)
         working-directory: src-tauri
         run: cargo test --all-targets --features desktop
+
+      - name: Check signaling server binary
+        working-directory: src-tauri
+        run: cargo check --bin lanchat-signaling --no-default-features --features signaling
 
   # Android 签名 APK 作为发布门槛：失败则 release 不发布。
   android:
@@ -153,6 +157,11 @@ jobs:
         working-directory: src-tauri
         run: cargo build --release --bin lanchat-web --features web --no-default-features --target ${{ matrix.target }}
 
+      # signaling 只做连接协调、不含 webrtc/ring 客户端栈，无需 clang；与 lanchat-web 同口径构建。
+      - name: Build signaling server binary
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-signaling --features signaling --no-default-features --target ${{ matrix.target }}
+
       - name: Package Windows NSIS installer
         working-directory: src-tauri
         run: cargo tauri build --target ${{ matrix.target }} --bundles nsis
@@ -164,6 +173,7 @@ jobs:
           $bundle = "src-tauri/target/${{ matrix.target }}/release/bundle"
           Copy-Item -Path "$bundle/nsis/*.exe" -Destination dist -Force
           Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-web.exe" -Destination dist -Force
+          Copy-Item -Path "src-tauri/target/${{ matrix.target }}/release/lanchat-signaling.exe" -Destination dist -Force
           Copy-Item -Path "THIRD_PARTY_NOTICES.md" -Destination dist -Force
           Get-ChildItem dist -File | ForEach-Object {
             "{0}  {1:N2} MiB" -f $_.Name, ($_.Length / 1MB)
@@ -188,9 +198,45 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Linux x64 信令服务二进制（公网部署常用形态）：产物名匹配 release 下载 pattern，随发布资产一并摊平。
+  signaling-linux:
+    name: signaling (linux x64)
+    needs: [audit, rust-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: signaling-linux
+
+      - name: Build signaling server binary (Linux x64)
+        working-directory: src-tauri
+        run: cargo build --release --bin lanchat-signaling --features signaling --no-default-features
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp src-tauri/target/release/lanchat-signaling dist/
+          ls -l dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanchat-next-release-signaling-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: publish pre-release
-    needs: [build, android, android-runtime-test]
+    needs: [build, signaling-linux, android, android-runtime-test]
     runs-on: ubuntu-latest
     # 手动触发且未填 tag 时只构建、不发布
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -215,6 +261,12 @@ jobs:
               platform=$(basename "$(dirname "$f")")
               arch=${platform#lanchat-next-release-windows-}
               base="lanchat-web-${arch}.exe"
+            fi
+            # 同上：lanchat-signaling.exe 双架构同名，同样加架构后缀避免 duplicate-basename 硬失败
+            if [ "$base" = "lanchat-signaling.exe" ]; then
+              platform=$(basename "$(dirname "$f")")
+              arch=${platform#lanchat-next-release-windows-}
+              base="lanchat-signaling-${arch}.exe"
             fi
             if [ -e "release-assets/$base" ]; then
               # 架构无关文件（第三方声明）会出现在每个平台的产物里，保留一份即可
@@ -244,7 +296,7 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## LANChat-Next 0.2.0-beta.7（预发布）
+            ## LANChat-Next 0.3.0-beta.1（预发布）
 
             beta.6 之后的修复发布。安全基线不变：Ed25519 设备身份 + TOFU 信任 +
             UDP v2 心跳验签/防重放、控制面/对等面分离 + WS 签名认证 + 会话 Cookie、
@@ -253,6 +305,13 @@ jobs:
 
             ### 本版变更
 
+            - **跨网络 P2P 直连（0.3.0 新功能，beta）**：不同网络（各自运营商 NAT 之后）的设备可经
+              WebRTC DataChannel 直接互通——仅 ICE/STUN、无 TURN、无任何业务中继，直连失败即失败。
+              P2P 默认关闭，在设置中开启并配置信令服务（`lanchat-signaling`，见 docs/P2P_DEPLOYMENT.md）；
+              通过一次性邀请添加跨网络设备，指纹仍须独立渠道核对后才可传文件。LAN 路径优先，
+              设备列表/聊天头部显示实际路径（LAN/P2P）。本地双实例端到端验证通过（邀请→协商→
+              ICE 直连确认→mTLS→双向文本→150MiB 分块文件 SHA256 一致→离线补发）；真实双 SIM
+              运营商 NAT 穿透未验证，见 docs/P2P_DESIGN.md 与已知限制。
             - **桌面/移动发送路径完整性修复（beta.4 遗留漏改，真机实测定位）**：beta.6 只统一了
               Web 发送路径；桌面/移动命令发送路径仍不声明 sha256（被接收端以
               `sha256_required` 拒绝）、不校验声明尺寸（空文件/截断/增长会假报成功）、失败
@@ -299,22 +358,25 @@ jobs:
 
             | 架构 | 安装包 |
             | --- | --- |
-            | Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` |
-            | Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` |
-            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.7_arm64.apk` |
+            | Windows x64 | `LANChat-Next_0.3.0-beta.1_x64-setup.exe` |
+            | Windows ARM64 | `LANChat-Next_0.3.0-beta.1_arm64-setup.exe` |
+            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.3.0-beta.1_arm64.apk` |
+            | Signaling server (Windows x64/ARM64) | `lanchat-signaling-x64.exe` / `lanchat-signaling-arm64.exe`（可选，P2P 部署用） |
+            | Signaling server (Linux x64) | `lanchat-signaling`（可选，P2P 部署用） |
 
             校验：见 `SHA256SUMS.txt`，Windows 下运行
             `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 比对。
 
             Android APK 使用新发布密钥签名（非 debug 签名），仅含 arm64-v8a 原生库；
             签名证书指纹见 `APKSIGNER_VERIFY.txt`。安装前请先卸载 beta.1–beta.3：
-            `adb install LANChat-Next_0.2.0-beta.7_arm64.apk`，或把 APK 复制到手机后
+            `adb install LANChat-Next_0.3.0-beta.1_arm64.apk`，或把 APK 复制到手机后
             点击安装（需在系统设置中允许安装未知来源应用）。
 
             ### 已知限制
 
             - **安装包未做代码签名**，Windows SmartScreen 会提示，需手动选择「仍要运行」。
             - **Web 模式（浏览器）发送文件不可用**：浏览器无法提供 mTLS 客户端证书，不能直连对端 mTLS 端口。请使用桌面端 / Android 发送文件。
+            - **P2P 为 direct-only**：无 TURN 回退，对称 NAT/严格 CGNAT 组合可能连接失败（界面显示原因代码）；真实双 SIM 穿透待实测。Android 需保持前台。
             - 本版本为 beta，仅建议在隔离局域网内验证；许可证事项已解决（见 LICENSE 与 THIRD_PARTY_NOTICES.md）。
             - Linux / MSI 不在本次发布门槛内。
 
