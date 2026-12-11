@@ -213,6 +213,13 @@ jobs:
             控制面/对等面分离 + WS 签名认证 + 会话 Cookie、rustls HTTPS/WSS + mTLS + SPKI pinning、
             文件传输授权绑定、路径/文件名净化、XSS 防护、可靠性（心跳容错/广播退避/DB 迁移/断点续传）。
 
+            ### 修订说明（2026-12-11）
+
+            本预发布的下载资产已替换为修复后的构建：修复 Android 点击上传按钮、打开已接收
+            文件、分享等文件操作即闪退的问题（tao ≥0.37 将 ndk_context 上下文由 Activity
+            改为 Application，JNI 调用失败且 pending exception 未清理）。维护者已在真机上
+            验证上述 Android 文件操作恢复正常。
+
             ### 下载
 
             | 架构 | 安装包 |
