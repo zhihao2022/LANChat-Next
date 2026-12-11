@@ -355,6 +355,11 @@ impl TransportManager {
             eprintln!("[P2P] p2p_peers 建表失败: {e}");
             return;
         }
+        // peer_identity 为懒建表（observe 时创建）；信令入口的信任复核 fail-closed
+        // 依赖该表存在，启动期先建表避免首帧因表缺失被误拒。
+        if let Err(e) = crate::trust::ensure_schema(&self.pool).await {
+            eprintln!("[P2P] peer_identity 建表失败: {e}");
+        }
         let mut s = P2pSettings::default();
         if let Some(v) = kv_get(&self.pool, KV_ENABLED).await {
             s.enabled = v == "1";
@@ -766,10 +771,10 @@ impl TransportManager {
         let spki = crate::identity::spki_sha256_of_public_key(&pubkey)
             .ok_or_else(|| "邀请公钥非法".to_string())?;
         let outcome = crate::trust::observe(&self.pool, &inv.inviter_did, &spki, None, now).await;
-        if matches!(
+        // fail-closed：换钥/已撤销或 DB 失败（Failed）一律拒绝导入。
+        if !matches!(
             outcome,
-            crate::trust::ObserveOutcome::KeyChanged { .. }
-                | crate::trust::ObserveOutcome::StillRevoked
+            crate::trust::ObserveOutcome::FirstSeen | crate::trust::ObserveOutcome::Known
         ) {
             return Err("该设备已被撤销（指纹冲突或已撤销），拒绝导入".into());
         }
@@ -946,9 +951,10 @@ impl TransportManager {
         invite_hash: Option<String>,
         manual: bool,
     ) {
-        // 操作员主动断开抑制自动复活；手动发起清除抑制。
+        // 操作员主动断开抑制自动复活；手动发起清除抑制与跨代重试计数。
         if manual {
             self.suppressed.lock().await.remove(did);
+            self.retry_state.lock().await.remove(did);
         } else if self.suppressed.lock().await.contains(did) {
             return;
         }
@@ -1557,17 +1563,35 @@ impl TransportManager {
         let handle = tokio::spawn(async move {
             let semaphore = Arc::new(tokio::sync::Semaphore::new(8));
             loop {
-                let (mut tcp, peer) = match listener.accept().await {
-                    Ok(v) => v,
-                    Err(e) => {
+                // 带超时 accept：会话被 teardown 后 task 不必等下个连接即可自退，
+                // 防 listener/注册表在无人连接时永久泄漏。
+                let accepted =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+                let (mut tcp, peer) = match accepted {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
                         eprintln!("[P2P] 桥 accept 失败: {e}");
                         break;
+                    }
+                    Err(_) => {
+                        // 超时轮次：复核会话仍为当前代次，否则退出循环。
+                        let alive = match (mgr_weak.upgrade(), sess_weak.upgrade()) {
+                            (Some(m), Some(s)) => m.session_current(&s).await,
+                            _ => false,
+                        };
+                        if !alive {
+                            break;
+                        }
+                        continue;
                     }
                 };
                 let (Some(mgr), Some(sess)) = (mgr_weak.upgrade(), sess_weak.upgrade()) else {
                     break;
                 };
-                if sess.cancelled.load(Ordering::SeqCst) || sess.generation != generation {
+                if sess.cancelled.load(Ordering::SeqCst)
+                    || sess.generation != generation
+                    || !mgr.session_current(&sess).await
+                {
                     continue;
                 }
                 let permit = match semaphore.clone().try_acquire_owned() {
@@ -1772,13 +1796,17 @@ impl TransportManager {
                 return;
             }
         };
-        // 撤销检查（所有消息类型）
+        // 撤销检查（所有消息类型）：DB 错误同样 fail-closed 拒绝本帧。
         match crate::trust::get(&self.pool, &env.from_did).await {
             Ok(Some(rec)) if rec.trust_state == crate::trust::TrustState::Revoked => {
                 eprintln!("[P2P] 已撤销设备 {} 的信令被拒", short_did(&env.from_did));
                 return;
             }
-            _ => {}
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("[P2P] 信任表查询失败，拒绝本帧: {e}");
+                return;
+            }
         }
         // 全局 seq 防重放（所有类型统一前置）：验签通过后、任何有副作用处理前。
         if !self.global_seq_ok(&env).await {
@@ -1885,10 +1913,7 @@ impl TransportManager {
             );
             return;
         }
-        if !self.observe_peer(&from, &pubkey).await {
-            return;
-        }
-        // 入站会话上限（防 Sybil/responder 僵尸堆积，与出站共用计数）。
+        // 入站会话上限先于 observe（防过额请求刷 TOFU 行）。
         {
             let sessions = self.sessions.lock().await;
             let active = sessions
@@ -1904,6 +1929,9 @@ impl TransportManager {
                 eprintln!("[P2P] 进行中会话已达上限，拒绝入站 invite");
                 return;
             }
+        }
+        if !self.observe_peer(&from, &pubkey).await {
+            return;
         }
         if !known {
             // 首次连接：记录为跨网络设备（tofu，待用户独立核对指纹确认）
@@ -2113,19 +2141,8 @@ impl TransportManager {
         if !self.observe_peer(&from, &pubkey).await {
             return;
         }
-        // 准入通过后原子消耗邀请（一次性）。
-        if !invite_hash.is_empty() {
-            let mut pending = self.pending_invites.lock().await;
-            match pending.get(&invite_hash) {
-                Some(exp) if *exp >= now => {
-                    pending.remove(&invite_hash);
-                }
-                _ => {
-                    eprintln!("[P2P] offer 邀请哈希已被消耗 {}", short_did(&from));
-                    return;
-                }
-            }
-        }
+        // 邀请消耗延后到会话解析/重复守卫/本地 seq 全部通过后原子执行（见下），
+        // 防错配 session 的 offer 烧毁一次性邀请。
         // 会话：复用 invite 建的 responder 会话（session_id 必须一致），否则新建。
         let session = match self.sessions.lock().await.get(&from).cloned() {
             Some(s) if !s.initiator && s.session_id == env.session_id => s,
@@ -2156,6 +2173,19 @@ impl TransportManager {
         }
         if !self.seq_ok(&session, env).await {
             return;
+        }
+        // 原子消耗邀请（一次性）：会话与序号均已确认合法后才移除。
+        if !invite_hash.is_empty() {
+            let mut pending = self.pending_invites.lock().await;
+            match pending.get(&invite_hash) {
+                Some(exp) if *exp >= now => {
+                    pending.remove(&invite_hash);
+                }
+                _ => {
+                    eprintln!("[P2P] offer 邀请哈希已被消耗 {}", short_did(&from));
+                    return;
+                }
+            }
         }
         // 记录 bind（供后续 candidate 校验）
         if let Ok(bind) = crate::signaling_proto::bind_for_offer(&env.sig) {

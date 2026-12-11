@@ -544,10 +544,17 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>, _guard: ConnGuard
                     .get("desc")
                     .and_then(|d| d.get("sdp"))
                     .or_else(|| env.payload.get("sdp"));
-                if let Some(sdp) = sdp_val {
-                    let ok = matches!(sdp.as_str(), Some(s) if s.len() <= MAX_SDP_BYTES);
-                    if !ok {
-                        log_drop(&env.from_did, &env.typ, "sdp_too_large");
+                match sdp_val {
+                    Some(sdp) => {
+                        let ok = matches!(sdp.as_str(), Some(s) if s.len() <= MAX_SDP_BYTES);
+                        if !ok {
+                            log_drop(&env.from_did, &env.typ, "sdp_too_large");
+                            continue;
+                        }
+                    }
+                    None => {
+                        // offer/answer 缺 SDP 直接丢弃（客户端侧 validate_sdp 为主防线）。
+                        log_drop(&env.from_did, &env.typ, "sdp_missing");
                         continue;
                     }
                 }

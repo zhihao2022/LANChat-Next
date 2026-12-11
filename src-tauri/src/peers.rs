@@ -327,7 +327,11 @@ impl PeerManager {
 /// 显示 lan；否则有 P2P 会话时显示 p2p）。
 fn enrich_peer_transport(peer: &mut Peer) {
     if let Some(status) = crate::transport::status_for_global(&peer.id) {
-        let lan_online = !peer.is_offline && !peer.addr.is_empty();
+        // 与 effective_addr 同口径：LAN 标签只给心跳新鲜的 LAN（防列表显示与实际路径不符）。
+        let now = crate::heartbeat::now_secs().max(0) as u64;
+        let lan_fresh =
+            now.saturating_sub(peer.last_seen) <= HEARTBEAT_OFFLINE_TIMEOUT.as_secs() + 4;
+        let lan_online = !peer.is_offline && !peer.addr.is_empty() && lan_fresh;
         peer.transport_type = if lan_online && !crate::transport::force_p2p_global() {
             "lan".to_string()
         } else {
