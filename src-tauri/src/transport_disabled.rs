@@ -38,7 +38,6 @@ pub struct P2pStatusView {
     pub reason: String,
     pub transport: String,
     pub ice_pair: Option<String>,
-    pub bridge_addr: Option<String>,
 }
 
 pub struct TransportContext {

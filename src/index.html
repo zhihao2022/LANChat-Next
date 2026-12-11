@@ -85,6 +85,7 @@
                         <input type="text" id="p2p-stun-input" placeholder="stun:stun.l.google.com:19302">
                     </div>
                     <div class="p2p-hint" data-i18n="p2p_stun_hint">仅支持 STUN，不支持 TURN（直连失败即失败）</div>
+                    <div class="p2p-hint" data-i18n="p2p_hint_android">Android 上请保持应用在前台：退到后台或被系统杀死后 P2P 连接将断开</div>
                 </div>
                 <div class="button-group">
                     <button id="save-p2p-btn" data-i18n="save">保存</button>
@@ -213,7 +214,7 @@
                         </button>
                         <h3 id="chat-with-name">用户名</h3>
                         <span id="peer-trust-badge" title="点击查看并确认设备身份" style="display:none;cursor:pointer;color:#c77d0a;font-size:12px;margin-left:8px"></span>
-                        <span id="peer-transport-badge" style="display:none;font-size:12px;margin-left:8px;color:#8be9fd"></span>
+                        <span id="peer-transport-badge" style="display:none;font-size:12px;margin-left:8px"></span>
                         <button id="select-mode-btn" title="多选">
                             <svg viewBox="0 0 24 24"
                                  width="20"

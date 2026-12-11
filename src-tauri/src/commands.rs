@@ -105,6 +105,8 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
     is_online: bool,
     pre_saved_msg_id: Option<i64>, // 消息已提前保存时传入（如 Android FD 缓存场景），不再新建
 ) -> Result<serde_json::Value, String> {
+    // P2P 已连通即视为在线（调用方 is_online 仅看 LAN 心跳位，可能滞后于刚建立的会话）。
+    let is_online = is_online || crate::transport::is_connected_global(&peer_id);
     // 决定存入数据库的状态：如果离线，那就是 pending 且不用显示上传中
     let overall_status = if is_online {
         "sent".to_string()
@@ -175,6 +177,10 @@ async fn upload_file_internal<R: tokio::io::AsyncRead + Unpin>(
         return Ok(serde_json::json!({
             "success": true, "file_name": file_name, "file_size": file_size,
         }));
+    }
+    if peer_addr.is_empty() {
+        cleanup_new_record(state.pool.clone(), message_id).await;
+        return Err("目标设备无可达地址（P2P 未连接且无 LAN 地址）".to_string());
     }
 
     // 获取自己的 ID（发送者 ID）
@@ -1061,6 +1067,8 @@ pub async fn send_file(
                     peer_addr = latest_addr;
                 }
             }
+            // P2P-only 设备 backend_addr 为空，后端纠正会冲掉桥地址——重新解析。
+            peer_addr = crate::transport::resolve_addr_for(&peer_id, &peer_addr);
             return upload_file_internal(
                 &app,
                 &state,
@@ -1104,6 +1112,8 @@ pub async fn send_file(
             peer_addr = latest_addr;
         }
     }
+    // P2P-only 设备 backend_addr 为空，后端纠正会冲掉桥地址——重新解析。
+    peer_addr = crate::transport::resolve_addr_for(&peer_id, &peer_addr);
     upload_file_internal(
         &app,
         &state,
@@ -2137,6 +2147,9 @@ pub async fn request_file(
         let addr = crate::transport::resolve_addr_for(&sender_peer.id, &sender_peer.addr);
         (sender_peer.id.clone(), addr)
     };
+    if target_addr.is_empty() {
+        return Err("发送方无可达地址（P2P 未连接且无 LAN 地址）".to_string());
+    }
     if ensure_peer_trusted(&state.pool, &sender_peer_id)
         .await
         .is_err()

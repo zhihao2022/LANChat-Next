@@ -103,7 +103,8 @@ function setTransportBadge(span, transportType, p2pState, p2pReason) {
   span.dataset.transport = isP2p ? "p2p" : "lan";
   const detail = [p2pState, p2pReason].filter((v) => typeof v === "string" && v).join(": ");
   span.title = detail || (isP2p ? t("transport_p2p_direct") : t("transport_lan_direct"));
-  span.classList.toggle("user-transport-warn", isP2p && isP2pFailedState(p2pState));
+  // 警告态与有效路径无关：P2P 失败即使当前走 LAN 也必须可见。
+  span.classList.toggle("user-transport-warn", isP2pFailedState(p2pState));
 }
 
 // 添加新用户到列表
@@ -549,15 +550,18 @@ function refreshPeerTransportBadge(peer) {
   const p2pState = peer.p2p_state || peer.p2pState || peer.state || "";
   const p2pReason = peer.p2p_reason || peer.p2pReason || peer.reason || "";
   const isP2p = transportType === "p2p";
-  const failed = isP2p && isP2pFailedState(p2pState);
+  // 失败与有效路径无关：LAN 在线时显示 LAN，但 P2P 失败原因仍须可见。
+  const failed = isP2pFailedState(p2pState);
 
   if (failed) {
     const detail = p2pReason
       ? (currentLang === "en" ? `${p2pState} (${p2pReason})` : `${p2pState}（${p2pReason}）`)
       : p2pState;
     badge.textContent = currentLang === "en" ? `P2P: ${detail}` : `P2P：${detail}`;
-  } else if (isP2p) {
+  } else if (isP2p && p2pState === "connected") {
     badge.textContent = t("transport_p2p_direct");
+  } else if (isP2p && p2pState) {
+    badge.textContent = currentLang === "en" ? `P2P: ${p2pState}` : `P2P：${p2pState}`;
   } else {
     badge.textContent = t("transport_lan_direct");
   }
@@ -1884,7 +1888,7 @@ function onReceiveMessage(message) {
     console.log("[UI] ✗ 不匹配当前聊天对象");
     // 处理未读红点和排序
     const userLi = document.querySelector(
-      `#user-list li[data-id="${message.from_id}"]`,
+      `#user-list li[data-id="${cssEscape(message.from_id)}"]`,
     );
     if (userLi) {
       userLi.classList.add("has-unread");
@@ -2563,6 +2567,8 @@ function initP2pPanel() {
   // mode / allow_loopback 面板无控件，保存时原样带回加载到的值避免冲掉后端默认。
   let loadedMode = "";
   let loadedAllowLoopback = false;
+  // 加载失败时禁止保存：字段停留在 HTML 默认值上，保存会把已存设置冲掉。
+  let settingsLoaded = false;
   let statusTimer = null;
 
   function clearMsgs() {
@@ -2594,8 +2600,10 @@ function initP2pPanel() {
     try {
       const settings = await apiGetP2pSettings();
       applySettings(settings);
+      settingsLoaded = true;
       return settings;
     } catch (e) {
+      settingsLoaded = false;
       console.warn("[UI] 加载 P2P 设置失败:", errText(e));
       showError(e);
       return null;
@@ -2669,6 +2677,10 @@ function initP2pPanel() {
     saveBtn.addEventListener("click", async () => {
       try {
         clearMsgs();
+        if (!settingsLoaded) {
+          if (errorMsg) errorMsg.textContent = t("p2p_settings_not_loaded");
+          return;
+        }
         const updated = await apiUpdateP2pSettings(
           enabledToggle ? enabledToggle.checked : false,
           signalingInput ? signalingInput.value.trim() : "",
@@ -2729,7 +2741,8 @@ function initP2pPanel() {
       try {
         clearMsgs();
         const result = await apiImportP2pInvite(invite);
-        const fp = (result && (result.fingerprint || result.peer_did)) || "";
+        // 后端 fingerprint 已带连字符分组，formatFingerprint 期望裸 DID，先去连字符防双重格式化。
+        const fp = ((result && (result.fingerprint || result.peer_did)) || "").replace(/-/g, "");
         if (importResult) {
           importResult.textContent = fp
             ? `${t("p2p_fingerprint_label")}: ${formatFingerprint(fp)}\n${t("p2p_imported_hint")}`
@@ -2971,6 +2984,8 @@ const i18n = {
     p2p_invite_input_placeholder: "粘贴对方的邀请",
     p2p_status_title: "P2P 连接状态",
     p2p_no_status: "暂无跨网络连接",
+    p2p_settings_not_loaded: "P2P 设置加载失败，已阻止保存以免覆盖原设置（请重试）",
+    p2p_hint_android: "Android 上请保持应用在前台：退到后台或被系统杀死后 P2P 连接将断开",
     p2p_saved: "✓ P2P 设置已保存",
     p2p_invite_generated: "✓ 邀请已生成，请复制后发给对方",
     p2p_invite_empty_result: "生成邀请失败：返回为空",
@@ -3045,6 +3060,8 @@ const i18n = {
     p2p_invite_input_placeholder: "Paste an invite from the other side",
     p2p_status_title: "P2P connection status",
     p2p_no_status: "No cross-network connections yet",
+    p2p_settings_not_loaded: "P2P settings failed to load; saving is blocked to avoid overwriting them (please retry)",
+    p2p_hint_android: "On Android keep the app in the foreground: P2P connections drop when the app is backgrounded or killed",
     p2p_saved: "✓ P2P settings saved",
     p2p_invite_generated: "✓ Invite generated — copy it to the other side",
     p2p_invite_empty_result: "Failed to generate invite: empty result",
@@ -4100,7 +4117,7 @@ async function showUserActionDialog(peerId, userName) {
     if (el.dataset.id === peerId) userLi = el;
   });
   const isOffline = userLi ? userLi.classList.contains("offline") : true;
-  const isP2p = !!(userLi && userLi.dataset.transport === "p2p");
+  const isP2p = !!(userLi && (userLi.dataset.transport === "p2p" || userLi.dataset.p2pState));
 
   // 2. 检测是否有聊天记录
   const history = await apiGetChatHistory(peerId, 1, 0);

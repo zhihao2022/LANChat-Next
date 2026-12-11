@@ -17,7 +17,7 @@ use crate::signaling_proto::{b64e, sign_auth_response, Envelope, MAX_FRAME_BYTES
 /// 客户端句柄（transport 持有）。
 #[derive(Clone)]
 pub struct SignalingHandle {
-    tx: mpsc::UnboundedSender<Envelope>,
+    tx: mpsc::Sender<Envelope>,
     enabled: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
 }
@@ -27,7 +27,11 @@ impl SignalingHandle {
         if !self.enabled.load(Ordering::SeqCst) {
             return Err("P2P 未启用".into());
         }
-        self.tx.send(env).map_err(|_| "信令连接已关闭".to_string())
+        // 有界队列 try_send：满时显式失败而非无限积压（失序/过期信令无意义）。
+        self.tx.try_send(env).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => "信令发送队列已满".to_string(),
+            mpsc::error::TrySendError::Closed(_) => "信令连接已关闭".to_string(),
+        })
     }
 
     pub fn is_alive(&self) -> bool {
@@ -44,9 +48,9 @@ impl SignalingHandle {
 pub fn spawn_client(
     identity: Arc<Identity>,
     url: String,
-    inbound_tx: mpsc::UnboundedSender<Envelope>,
+    inbound_tx: mpsc::Sender<Envelope>,
 ) -> SignalingHandle {
-    let (tx, rx) = mpsc::unbounded_channel::<Envelope>();
+    let (tx, rx) = mpsc::channel::<Envelope>(256);
     let enabled = Arc::new(AtomicBool::new(true));
     let alive = Arc::new(AtomicBool::new(false));
     let handle = SignalingHandle {
@@ -70,8 +74,8 @@ pub fn spawn_client(
 struct ClientTask {
     identity: Arc<Identity>,
     url: String,
-    inbound_tx: mpsc::UnboundedSender<Envelope>,
-    out_rx: mpsc::UnboundedReceiver<Envelope>,
+    inbound_tx: mpsc::Sender<Envelope>,
+    out_rx: mpsc::Receiver<Envelope>,
     enabled: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     ever_authenticated: Arc<AtomicBool>,
@@ -81,11 +85,15 @@ impl ClientTask {
     async fn run(mut self) {
         let mut backoff = Duration::from_secs(1);
         while self.enabled.load(Ordering::SeqCst) {
+            let started = std::time::Instant::now();
+            let result = self.run_once().await;
             let was_authenticated = self.ever_authenticated.swap(false, Ordering::SeqCst);
-            if was_authenticated {
+            // 仅当连接真正存活过（认证后 ≥5s）才重置退避；auth 后瞬断不重置，
+            // 避免 1s 频率的空转重连风暴。
+            if was_authenticated && started.elapsed() >= Duration::from_secs(5) {
                 backoff = Duration::from_secs(1);
             }
-            match self.run_once().await {
+            match result {
                 Ok(()) => {}
                 Err(e) => {
                     eprintln!(
@@ -107,7 +115,14 @@ impl ClientTask {
     }
 
     async fn run_once(&mut self) -> Result<(), String> {
-        let connect_fut = tokio_tungstenite::connect_async(&self.url);
+        // 库层帧上限前置（默认 64MiB，应用层检查在其缓冲整帧后才生效）。
+        let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(MAX_FRAME_BYTES),
+            max_frame_size: Some(MAX_FRAME_BYTES),
+            ..Default::default()
+        };
+        let connect_fut =
+            tokio_tungstenite::connect_async_with_config(&self.url, Some(ws_config), false);
         let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_fut)
             .await
             .map_err(|_| "信令连接超时".to_string())?
@@ -129,21 +144,28 @@ impl ClientTask {
         ))
         .await
         .map_err(|e| format!("发送认证响应失败: {e}"))?;
-        let _ = self.recv_auth_stage(&mut ws, "auth_ok").await;
+        // auth_ok 必须确立：失败即断开重试，不得在未认证状态进入泵循环。
+        self.recv_auth_stage(&mut ws, "auth_ok").await?;
         self.alive.store(true, Ordering::SeqCst);
         self.ever_authenticated.store(true, Ordering::SeqCst);
         println!("[P2P-Sig] 信令认证完成（已连接）");
 
         let mut ping = tokio::time::interval(Duration::from_secs(20));
         ping.tick().await;
+        let mut last_rx = std::time::Instant::now();
         loop {
             if !self.enabled.load(Ordering::SeqCst) {
                 let _ = ws.close(None).await;
                 return Ok(());
             }
+            // 半开连接读超时：60s 无任何入站帧即断开重连（不依赖对端配合）。
+            if last_rx.elapsed() > Duration::from_secs(60) {
+                return Err("信令无响应超时（60s）".into());
+            }
             tokio::select! {
                 biased;
                 msg = ws.next() => {
+                    last_rx = std::time::Instant::now();
                     match msg {
                         Some(Ok(WsMessage::Text(text))) => {
                             if text.len() > MAX_FRAME_BYTES {
@@ -152,7 +174,8 @@ impl ClientTask {
                             }
                             match serde_json::from_str::<Envelope>(&text) {
                                 Ok(env) => {
-                                    if self.inbound_tx.send(env).is_err() {
+                                    // 有界分发队列：await 背压（满时阻塞读取而非丢弃协商信令）。
+                                    if self.inbound_tx.send(env).await.is_err() {
                                         return Err("本地信令分发通道关闭".into());
                                     }
                                 }

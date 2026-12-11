@@ -13,6 +13,9 @@ node_modules/
 dist/
 *.log
 
+# Python（e2e 测试脚本）
+__pycache__/
+
 # IDE
 .vscode/
 .idea/

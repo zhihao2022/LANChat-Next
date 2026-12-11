@@ -37,6 +37,8 @@ use lanchat::trust::is_valid_peer_id;
 
 const MAX_CONNECTIONS: usize = 256;
 const MAX_SESSIONS: usize = 512;
+/// 单身份（任一端 DID）会话上限：全局上限防不住单身份 Sybil 配额耗尽。
+const MAX_SESSIONS_PER_DID: usize = 16;
 const SESSION_TTL_SECS: i64 = 180;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const CHALLENGE_TTL_SECS: i64 = 120;
@@ -536,7 +538,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>, _guard: ConnGuard
                 continue;
             }
             if matches!(env.typ.as_str(), "offer" | "answer") {
-                if let Some(sdp) = env.payload.get("sdp") {
+                // 客户端实际形态为 payload.desc.sdp（desc 为完整 RTCSessionDescription）。
+                let sdp_val = env
+                    .payload
+                    .get("desc")
+                    .and_then(|d| d.get("sdp"))
+                    .or_else(|| env.payload.get("sdp"));
+                if let Some(sdp) = sdp_val {
                     let ok = matches!(sdp.as_str(), Some(s) if s.len() <= MAX_SDP_BYTES);
                     if !ok {
                         log_drop(&env.from_did, &env.typ, "sdp_too_large");
@@ -566,6 +574,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>, _guard: ConnGuard
                             drop_reason = Some("session_unknown");
                         } else if inner.sessions.len() >= MAX_SESSIONS {
                             drop_reason = Some("session_limit");
+                        } else if inner
+                            .sessions
+                            .values()
+                            .filter(|s| {
+                                s.initiator_did == env.from_did || s.responder_did == env.from_did
+                            })
+                            .count()
+                            >= MAX_SESSIONS_PER_DID
+                        {
+                            drop_reason = Some("session_limit_per_did");
                         } else {
                             inner.sessions.insert(
                                 env.session_id.clone(),
@@ -671,7 +689,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<ServerState>>)
     let guard = ConnGuard {
         state: state.clone(),
     };
-    ws.on_upgrade(move |socket| handle_ws(socket, state, guard))
+    // 库层帧上限（应用层 64KiB 检查在缓冲整帧之后才生效，此处前置）。
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_ws(socket, state, guard))
 }
 
 async fn healthz(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {

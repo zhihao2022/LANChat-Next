@@ -911,7 +911,13 @@ fn resolve_peer_target(
         }
         return None;
     }
-    let p = peers.iter().find(|p| p.addr == supplied_addr)?;
+    // 无 peer_id 的旧路径：空地址不得匹配（防任意 addr="" peer 被误命中）。
+    if supplied_addr.is_empty() {
+        return None;
+    }
+    let p = peers
+        .iter()
+        .find(|p| !p.addr.is_empty() && p.addr == supplied_addr)?;
     Some((p.addr.clone(), p.id.clone()))
 }
 
@@ -4461,6 +4467,14 @@ async fn delete_user_http(
                 .into_response()
         }
     };
+
+    // P2P 清理（与桌面 delete_user_complete 对齐）：关会话、删跨网络设备记录，
+    // 防保活复活已删联系人、防 auto_reconnect 在重启后重连已删设备。
+    crate::transport::close_session_for(&payload.peer_id);
+    let _ = sqlx::query("DELETE FROM p2p_peers WHERE did = ?")
+        .bind(&payload.peer_id)
+        .execute(&state.pool)
+        .await;
 
     match crate::db::delete_user_and_history(&state.pool, &my_id, &payload.peer_id).await {
         Ok(_) => {

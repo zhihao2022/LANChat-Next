@@ -62,7 +62,6 @@ pub struct P2pStatusView {
     pub reason: String,
     pub transport: String,
     pub ice_pair: Option<String>,
-    pub bridge_addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +122,8 @@ struct Session {
     initiator: bool,
     state: AsyncMutex<P2pState>,
     reason: AsyncMutex<String>,
-    retries: AtomicUsize,
+    /// 发起方携带的邀请哈希（首次连接时 offer 须回带以供消耗核验）。
+    invite_hash: Option<String>,
     seq_out: AtomicU64,
     last_seq_in: AsyncMutex<u64>,
     pc: AsyncMutex<Option<Arc<dyn PeerConnection>>>,
@@ -169,7 +169,9 @@ pub struct TransportManager {
     peer_manager: Arc<PeerManager>,
     ctx: TransportContext,
     settings: RwLock<P2pSettings>,
-    clients: AsyncMutex<HashMap<String, SignalingHandle>>,
+    // std RwLock：同步入队路径（sign_and_send 的候选回调）必须无 await 取句柄，
+    // 保证信令严格按 seq 顺序入队（spawn-per-envelope 会重排）。
+    clients: RwLock<HashMap<String, SignalingHandle>>,
     sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
     /// 待消耗邀请：invite_id_sha256(b64) → exp。
     pending_invites: AsyncMutex<HashMap<String, i64>>,
@@ -177,7 +179,12 @@ pub struct TransportManager {
     gen_counter: AtomicU64,
     seq_tracker: AsyncMutex<SeqTracker>,
     inbound_started: AtomicBool,
-    inbound_tx: AsyncMutex<Option<mpsc::UnboundedSender<Envelope>>>,
+    inbound_tx: AsyncMutex<Option<mpsc::Sender<Envelope>>>,
+    /// 操作员主动断开/移除的 DID 抑制集：自动重连与延迟重试不得复活，
+    /// 仅手动 connect_peer 清除。
+    suppressed: AsyncMutex<std::collections::HashSet<String>>,
+    /// 跨代次重试记账：did → (连续失败次数, 末次失败時刻)，成功连通清零。
+    retry_state: AsyncMutex<HashMap<String, (usize, i64)>>,
     my_did: String,
 }
 
@@ -205,7 +212,10 @@ pub fn is_connected_global(did: &str) -> bool {
 
 pub fn force_p2p_global() -> bool {
     global()
-        .map(|m| m.settings().mode == "force_p2p")
+        .map(|m| {
+            let s = m.settings();
+            s.enabled && s.mode == "force_p2p"
+        })
         .unwrap_or(false)
 }
 
@@ -254,21 +264,45 @@ async fn kv_set(pool: &Pool<Sqlite>, key: &str, value: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// 环境变量覆盖只接受合法值；非法值忽略并告警（保留 DB 值），避免静默误配置。
 fn env_override(s: &mut P2pSettings) {
+    fn parse_bool(v: &str) -> Option<bool> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        }
+    }
     if let Ok(v) = std::env::var("LANCHAT_P2P_ENABLED") {
-        s.enabled = v == "1" || v.eq_ignore_ascii_case("true");
+        match parse_bool(&v) {
+            Some(b) => s.enabled = b,
+            None => eprintln!("[P2P] 环境变量 LANCHAT_P2P_ENABLED 非法，已忽略: {v}"),
+        }
     }
     if let Ok(v) = std::env::var("LANCHAT_P2P_SIGNALING_URL") {
-        if !v.trim().is_empty() {
-            s.signaling_url = v.trim().to_string();
+        let v = v.trim();
+        if !v.is_empty() {
+            if validate_signaling_url(v).is_ok() {
+                s.signaling_url = v.to_string();
+            } else {
+                eprintln!("[P2P] 环境变量 LANCHAT_P2P_SIGNALING_URL 非法，已忽略");
+            }
         }
     }
     if let Ok(v) = std::env::var("LANCHAT_P2P_STUN_URLS") {
-        s.stun_urls = v
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect();
+        let mut urls = Vec::new();
+        for entry in v.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            if validate_stun_url(entry).is_ok() {
+                urls.push(entry.to_string());
+            } else {
+                eprintln!("[P2P] 环境变量 STUN 条目非法，已忽略该条: {entry}");
+            }
+        }
+        s.stun_urls = urls;
     }
     if let Ok(v) = std::env::var("LANCHAT_P2P_MODE") {
         if v == "force_p2p" || v == "auto" {
@@ -276,7 +310,10 @@ fn env_override(s: &mut P2pSettings) {
         }
     }
     if let Ok(v) = std::env::var("LANCHAT_P2P_ALLOW_LOOPBACK") {
-        s.allow_loopback = v == "1" || v.eq_ignore_ascii_case("true");
+        match parse_bool(&v) {
+            Some(b) => s.allow_loopback = b,
+            None => eprintln!("[P2P] 环境变量 LANCHAT_P2P_ALLOW_LOOPBACK 非法，已忽略: {v}"),
+        }
     }
 }
 
@@ -294,7 +331,9 @@ impl TransportManager {
             peer_manager,
             ctx,
             settings: RwLock::new(P2pSettings::default()),
-            clients: AsyncMutex::new(HashMap::new()),
+            clients: RwLock::new(HashMap::new()),
+            suppressed: AsyncMutex::new(std::collections::HashSet::new()),
+            retry_state: AsyncMutex::new(HashMap::new()),
             sessions: AsyncMutex::new(HashMap::new()),
             pending_invites: AsyncMutex::new(HashMap::new()),
             bridge_registry: RwLock::new(HashMap::new()),
@@ -421,6 +460,8 @@ impl TransportManager {
             self.close_all_sessions().await;
             return Ok(effective);
         }
+        // 用户重新启用视为新的连接意图：清除主动断开抑制，允许自动重连。
+        self.suppressed.lock().await.clear();
         if !effective.signaling_url.is_empty() {
             if effective.signaling_url != old_url {
                 // 地址变更：旧客户端停用，新地址重新认证（会话由重连重建）
@@ -436,8 +477,14 @@ impl TransportManager {
     }
 
     async fn stop_all_clients(&self) {
-        let mut clients = self.clients.lock().await;
-        for (_, c) in clients.drain() {
+        let clients: Vec<SignalingHandle> = {
+            let mut guard = match self.clients.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.drain().map(|(_, c)| c).collect()
+        };
+        for c in clients {
             c.stop();
         }
     }
@@ -452,14 +499,22 @@ impl TransportManager {
     // ── 地址解析 ──────────────────────────────────────────────────────
 
     /// 有效目标地址：健康 LAN 优先（auto），否则桥地址，否则原地址。
+    /// LAN 健康按心跳新鲜度判定（last_seen 仅由 LAN 心跳刷新，P2P 保活不触碰），
+    /// 双通道存活分离：P2P 连通不会把已死 LAN 伪装成健康。
+    /// force_p2p 模式下无桥即返回空（不回退 LAN，保证测试路径真实）。
     pub fn effective_addr(&self, did: &str, fallback: &str) -> String {
-        let force = self.settings().mode == "force_p2p";
+        let settings = self.settings();
+        let force = settings.enabled && settings.mode == "force_p2p";
         let peer = self.peer_manager.get_peer(did);
-        if !force {
-            if let Some(p) = &peer {
-                if !p.is_offline && !p.addr.is_empty() {
-                    return p.addr.clone();
-                }
+        if force {
+            return self.bridge_addr_for(did).unwrap_or_default();
+        }
+        if let Some(p) = &peer {
+            let now = crate::heartbeat::now_secs().max(0) as u64;
+            let lan_fresh = now.saturating_sub(p.last_seen)
+                <= crate::peers::HEARTBEAT_OFFLINE_TIMEOUT.as_secs() + 4;
+            if !p.is_offline && !p.addr.is_empty() && lan_fresh {
+                return p.addr.clone();
             }
         }
         if let Some(b) = self.bridge_addr_for(did) {
@@ -513,7 +568,6 @@ impl TransportManager {
                 .unwrap_or_default(),
             transport: "p2p".into(),
             ice_pair: s.eq_pair.read().ok().and_then(|g| g.clone()),
-            bridge_addr: None,
         })
     }
 
@@ -527,7 +581,6 @@ impl TransportManager {
                 reason: s.reason.lock().await.clone(),
                 transport: "p2p".into(),
                 ice_pair: s.ice_pair.lock().await.clone(),
-                bridge_addr: s.bridge_addr.lock().await.clone(),
             });
         }
         out
@@ -542,9 +595,24 @@ impl TransportManager {
         (self.ctx.emit)(v);
     }
 
+    /// 会话仍为该 DID 的当前代次且未取消（异步竞态后的代次复核）。
+    async fn session_current(&self, session: &Arc<Session>) -> bool {
+        if session.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(&session.did)
+            .map(|s| Arc::ptr_eq(s, session))
+            .unwrap_or(false)
+    }
+
     async fn set_session_state(&self, s: &Session, st: P2pState, reason: &str) {
         s.set_state(st, reason).await;
         s.eq_state.store(state_code(st), Ordering::SeqCst);
+        // 双通道存活分离：仅镜像 P2P 通道连通位，不触碰 LAN 心跳时间戳。
+        self.peer_manager
+            .set_p2p_connected(&s.did, st == P2pState::Connected);
         if let Ok(mut g) = s.eq_reason.write() {
             *g = reason.to_string();
         }
@@ -563,21 +631,13 @@ impl TransportManager {
         if self.inbound_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<Envelope>();
+        // 有界分发队列：洪泛时对信令读取形成背压而非无限积压内存。
+        let (tx, mut rx) = mpsc::channel::<Envelope>(1024);
         if let Some(old) = self.inbound_tx.lock().await.replace(tx) {
             drop(old);
         }
-        let mgr = GLOBAL_TRANSPORT.get().cloned();
-        // manager 尚未 set_global 时（极早期 init 调用）直接返回；
-        // init 由持 Arc 的一方在调用前已 set_global（start_server 顺序保证）。
+        let mgr = self.clone();
         tokio::spawn(async move {
-            let mgr = match mgr {
-                Some(m) => m,
-                None => {
-                    eprintln!("[P2P] 信令分发未启动：全局 TransportManager 未注册");
-                    return;
-                }
-            };
             while let Some(env) = rx.recv().await {
                 mgr.handle_signal(env).await;
             }
@@ -589,39 +649,43 @@ impl TransportManager {
             return Err("信令地址未配置".into());
         }
         validate_signaling_url(url)?;
-        {
-            let clients = self.clients.lock().await;
-            if clients.contains_key(url) {
-                return Ok(());
-            }
-        }
         let tx = {
             let guard = self.inbound_tx.lock().await;
             guard
                 .clone()
                 .ok_or_else(|| "信令分发未初始化".to_string())?
         };
+        // 持写锁跨越创建+插入：杜绝两个并发调用方各生一个 ClientTask
+        // （被覆写的句柄若不 stop 会永久重连）。
+        let mut clients = match self.clients.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if clients.contains_key(url) {
+            return Ok(());
+        }
         let handle = crate::signaling::spawn_client(self.identity.clone(), url.to_string(), tx);
-        self.clients.lock().await.insert(url.to_string(), handle);
+        clients.insert(url.to_string(), handle);
         Ok(())
     }
 
-    async fn client_for(&self, url: &str) -> Option<SignalingHandle> {
-        self.clients.lock().await.get(url).cloned()
+    fn client_for(&self, url: &str) -> Option<SignalingHandle> {
+        self.clients.read().ok().and_then(|g| g.get(url).cloned())
     }
 
+    /// 同步入队：保证同一会话信令严格按 seq 分配顺序到达信令服务
+    /// （每信封一 spawn 会重排，导致对端 seq 单调校验误杀 answer）。
     fn send_envelope(self: &Arc<Self>, url: &str, env: Envelope) {
-        let mgr = self.clone();
-        let url = url.to_string();
-        tokio::spawn(async move {
-            if let Some(c) = mgr.client_for(&url).await {
+        match self.client_for(url) {
+            Some(c) => {
                 if let Err(e) = c.send(env) {
                     eprintln!("[P2P] 信令发送失败: {e}");
                 }
-            } else {
+            }
+            None => {
                 eprintln!("[P2P] 无信令客户端（{url}），信令丢失");
             }
-        });
+        }
     }
 
     fn sign_and_send(self: &Arc<Self>, session: &Arc<Session>, typ: &str, mut payload: Value) {
@@ -645,6 +709,13 @@ impl TransportManager {
         if typ == "offer" {
             if let Ok(mut g) = session.offer_sig.write() {
                 *g = env.sig.clone();
+            }
+            // 本会话后续 candidate 的 bind 即源于本 offer 签名，发起方同步落盘，
+            // 使 trickle 候选自始带正确 bind（接收端强制校验）。
+            if let Ok(bind) = crate::signaling_proto::bind_for_offer(&env.sig) {
+                if let Ok(mut b) = session.bind.write() {
+                    *b = bind;
+                }
             }
         }
         let url = session.signaling_url.clone();
@@ -704,25 +775,28 @@ impl TransportManager {
         }
         self.upsert_p2p_peer(&inv.inviter_did, &pubkey, &inv.signaling_url, None)
             .await?;
-        // 内存 peer：P2P-only，addr 留空（永不写持久化地址）
-        let name = format!("P2P 设备 {}", &inv.inviter_did[..8]);
-        let _ = crate::db::save_or_update_user(
-            &self.pool,
-            inv.inviter_did.clone(),
-            name.clone(),
-            String::new(),
-            true,
-            0,
-        )
-        .await;
-        self.peer_manager.add_or_update_with_memory(
-            inv.inviter_did.clone(),
-            name.clone(),
-            String::new(),
-            0,
-        );
-        // 撤销保活误标：新建即离线，连接成功后由保活标在线
-        self.peer_manager.force_mark_offline(&inv.inviter_did);
+        // 内存 peer：P2P-only，addr 留空（永不写持久化地址）。
+        // 已知 LAN 设备不得被空地址覆写（内存 + users 表 + pin 种子都会受损）。
+        if !self.has_lan_addr(&inv.inviter_did).await {
+            let name = format!("P2P 设备 {}", short_did(&inv.inviter_did));
+            let _ = crate::db::save_or_update_user(
+                &self.pool,
+                inv.inviter_did.clone(),
+                name.clone(),
+                String::new(),
+                true,
+                0,
+            )
+            .await;
+            self.peer_manager.add_or_update_with_memory(
+                inv.inviter_did.clone(),
+                name.clone(),
+                String::new(),
+                0,
+            );
+            // 新建即离线，连接成功后由连通镜像标在线
+            self.peer_manager.force_mark_offline(&inv.inviter_did);
+        }
 
         let hash = crate::signaling_proto::invite_id_hash(&inv.invite_id)?;
         let info = json!({
@@ -806,6 +880,23 @@ impl TransportManager {
         Ok(())
     }
 
+    /// 是否已有非空 LAN 地址（内存 peer 或 users 表行）：防 P2P 记录覆写 LAN 地址。
+    async fn has_lan_addr(&self, did: &str) -> bool {
+        if let Some(p) = self.peer_manager.get_peer(did) {
+            if !p.addr.is_empty() {
+                return true;
+            }
+        }
+        sqlx::query_scalar::<_, String>("SELECT addr FROM users WHERE id = ?")
+            .bind(did)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+    }
+
     pub async fn remove_peer(&self, did: &str) -> Result<(), String> {
         self.close_session(did, true).await;
         sqlx::query("DELETE FROM p2p_peers WHERE did = ?")
@@ -813,6 +904,12 @@ impl TransportManager {
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        // 同步删除 users 行防重启复活（聊天历史保留，与删除用户语义区分）；
+        // trust 记录一并遗忘（移除跨网络设备即撤销其信任记录）。
+        let _ = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(did)
+            .execute(&self.pool)
+            .await;
         self.peer_manager.remove_peer(did);
         let _ = crate::trust::forget(&self.pool, did).await;
         Ok(())
@@ -849,6 +946,22 @@ impl TransportManager {
         invite_hash: Option<String>,
         manual: bool,
     ) {
+        // 操作员主动断开抑制自动复活；手动发起清除抑制。
+        if manual {
+            self.suppressed.lock().await.remove(did);
+        } else if self.suppressed.lock().await.contains(did) {
+            return;
+        }
+        if !self.settings().enabled {
+            return;
+        }
+        // 已撤销设备不发起（防御纵深：demand 路径亦然）。
+        if matches!(
+            crate::trust::get(&self.pool, did).await,
+            Ok(Some(rec)) if rec.trust_state == crate::trust::TrustState::Revoked
+        ) {
+            return;
+        }
         // 已有进行中/已连通会话则不重复发起。
         {
             let sessions = self.sessions.lock().await;
@@ -900,7 +1013,7 @@ impl TransportManager {
             initiator: true,
             state: AsyncMutex::new(P2pState::Signaling),
             reason: AsyncMutex::new(String::new()),
-            retries: AtomicUsize::new(0),
+            invite_hash: invite_hash.clone(),
             seq_out: AtomicU64::new(0),
             last_seq_in: AsyncMutex::new(0),
             pc: AsyncMutex::new(None),
@@ -923,10 +1036,17 @@ impl TransportManager {
             eq_reason: RwLock::new(String::new()),
             eq_pair: RwLock::new(None),
         });
-        self.sessions
-            .lock()
-            .await
-            .insert(did.to_string(), session.clone());
+        // 插入前复查（check 与 insert 之间跨越了多次 await，防并发双生会话）。
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get(did) {
+                let st = *existing.state.lock().await;
+                if !st.is_terminal() {
+                    return;
+                }
+            }
+            sessions.insert(did.to_string(), session.clone());
+        }
         let _ = self.ensure_client(&url).await;
         self.set_session_state(&session, P2pState::Signaling, "")
             .await;
@@ -966,7 +1086,7 @@ impl TransportManager {
             initiator,
             state: AsyncMutex::new(P2pState::IceNegotiating),
             reason: AsyncMutex::new(String::new()),
-            retries: AtomicUsize::new(0),
+            invite_hash: None,
             seq_out: AtomicU64::new(0),
             last_seq_in: AsyncMutex::new(0),
             pc: AsyncMutex::new(None),
@@ -995,6 +1115,16 @@ impl TransportManager {
         self: &Arc<Self>,
         session: &Arc<Session>,
     ) -> Result<Arc<dyn PeerConnection>, String> {
+        // 覆写守卫：旧 PC/入站任务先退场再建新（防双 PC 僵尸与旧任务误杀新会话）；
+        // auth_flag 按新 PC 重置（防上代认证结论串代）。
+        if let Some(old_task) = session.dc_in_task.lock().await.take() {
+            old_task.abort();
+        }
+        let old_pc = { session.pc.lock().await.take() };
+        if let Some(old_pc) = old_pc {
+            let _ = tokio::time::timeout(Duration::from_secs(5), old_pc.close()).await;
+        }
+        session.auth_flag.store(false, Ordering::SeqCst);
         let settings = self.settings();
         let ice_servers: Vec<RTCIceServer> = settings
             .stun_urls
@@ -1235,7 +1365,11 @@ impl TransportManager {
             self.fail_session(session, "mtls_auth_failed").await;
             return;
         }
-        session.retries.store(0, Ordering::SeqCst);
+        // 代次复核：探针宽限期内会话可能已被断开/替换，过期会话不得再启桥。
+        if !self.session_current(session).await {
+            return;
+        }
+        self.retry_state.lock().await.remove(&session.did);
         self.set_session_state(session, P2pState::Connected, "direct")
             .await;
         if let Err(e) = self.ensure_bridge(session).await {
@@ -1244,19 +1378,20 @@ impl TransportManager {
             return;
         }
         // 路径复查监控
-        let mgr = GLOBAL_TRANSPORT.get().cloned();
-        if let Some(m) = mgr {
+        {
+            let mgr = self.clone();
             let s2 = session.clone();
-            tokio::spawn(async move { m.monitor_pair(s2).await });
+            tokio::spawn(async move { mgr.monitor_pair(s2).await });
         }
-        // 补发pending（LAN 重连边沿同一路径，这里以桥地址）
+        // 补发 pending：经 effective_addr 解析（auto 遵循 LAN 优先，force 走桥）。
         let bridge = session.bridge_addr.lock().await.clone().unwrap_or_default();
-        if !bridge.is_empty() {
+        let target = self.effective_addr(&session.did, &bridge);
+        if !target.is_empty() {
             let pool = self.pool.clone();
             let did = session.did.clone();
             tokio::spawn(async move {
                 let _ =
-                    crate::network::messaging::resend_pending_messages(&pool, &did, &bridge, None)
+                    crate::network::messaging::resend_pending_messages(&pool, &did, &target, None)
                         .await;
             });
         }
@@ -1335,7 +1470,14 @@ impl TransportManager {
             use tokio::io::AsyncWriteExt as _;
             // flush 强迫 rustls 把 TLS1.3 的 client Finished 飞行写入底层流
             // （connect 完成时它可能仍滞留在 rustls 输出缓冲中）。
-            let _ = tokio::time::timeout(Duration::from_secs(3), tls.flush()).await;
+            // flush 超时 = Finished 未能送出，探针判负（不谎报 Connected）。
+            match tokio::time::timeout(Duration::from_secs(3), tls.flush()).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    eprintln!("[P2P] mTLS 探针 flush 失败/超时");
+                    return false;
+                }
+            }
             let _ = tokio::time::timeout(Duration::from_secs(3), tls.shutdown()).await;
         }
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1376,8 +1518,13 @@ impl TransportManager {
     }
 
     async fn ensure_bridge(self: &Arc<Self>, session: &Arc<Session>) -> Result<(), String> {
-        if session.bridge_addr.lock().await.is_some() {
+        // 持桥槽锁跨越绑定+注册全程：并发 complete_connected 不会双生监听/注册表条目。
+        let mut slot = session.bridge_addr.lock().await;
+        if slot.is_some() {
             return Ok(());
+        }
+        if !self.session_current(session).await {
+            return Err("会话已过期（代次复核失败）".into());
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1387,13 +1534,21 @@ impl TransportManager {
             .map_err(|e| format!("桥地址获取失败: {e}"))?
             .to_string();
         crate::tls::set_pin(&addr, &session.did);
-        self.bridge_registry
-            .write()
-            .map(|mut r| {
-                r.insert(addr.clone(), (session.did.clone(), session.generation));
-            })
-            .map_err(|_| "桥注册表锁中毒".to_string())?;
-        *session.bridge_addr.lock().await = Some(addr.clone());
+        let reg_ok = {
+            match self.bridge_registry.write() {
+                Ok(mut r) => {
+                    r.insert(addr.clone(), (session.did.clone(), session.generation));
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if !reg_ok {
+            crate::tls::remove_pin(&addr);
+            return Err("桥注册表锁中毒".to_string());
+        }
+        *slot = Some(addr.clone());
+        drop(slot);
         println!("[P2P] 回环桥已就绪 {} → {}", addr, short_did(&session.did));
 
         let mgr_weak = Arc::downgrade(self);
@@ -1425,19 +1580,25 @@ impl TransportManager {
                 let pc = sess.pc.lock().await.clone();
                 let Some(pc) = pc else { continue };
                 let label = format!("lanchat-{}", sess.dc_counter.fetch_add(1, Ordering::SeqCst));
-                let dc = match pc
-                    .create_data_channel(
+                let dc = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    pc.create_data_channel(
                         &label,
                         Some(RTCDataChannelInit {
                             ordered: true,
                             ..Default::default()
                         }),
-                    )
-                    .await
+                    ),
+                )
+                .await
                 {
-                    Ok(d) => d,
-                    Err(e) => {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(e)) => {
                         eprintln!("[P2P] 桥新建 DC 失败: {e}");
+                        continue;
+                    }
+                    Err(_) => {
+                        eprintln!("[P2P] 桥新建 DC 超时（10s）");
                         continue;
                     }
                 };
@@ -1467,22 +1628,32 @@ impl TransportManager {
             h.abort();
         }
         if let Some(addr) = session.bridge_addr.lock().await.take() {
-            crate::tls::remove_pin(&addr);
-            if let Ok(mut r) = self.bridge_registry.write() {
-                r.remove(&addr);
+            // 代次校验后才摘 pin/注册表：旧代次迟到的 teardown 不得摘掉
+            // 新代次复用同一临时端口的条目。
+            let ours = self
+                .bridge_registry
+                .read()
+                .ok()
+                .and_then(|r| r.get(&addr).map(|(_, g)| *g == session.generation))
+                .unwrap_or(false);
+            if ours {
+                crate::tls::remove_pin(&addr);
+                if let Ok(mut r) = self.bridge_registry.write() {
+                    r.remove(&addr);
+                }
             }
         }
     }
 
     async fn fail_session(&self, session: &Arc<Session>, reason: &str) {
-        if session.cancelled.load(Ordering::SeqCst) {
+        // 原子置取消：失败与操作员关闭只允许一方进入终态处理。
+        if session.cancelled.swap(true, Ordering::SeqCst) {
             return;
         }
         let st = *session.state.lock().await;
         if st.is_terminal() {
             return;
         }
-        session.cancelled.store(true, Ordering::SeqCst);
         self.set_session_state(session, P2pState::Failed, reason)
             .await;
         self.teardown_bridge(session).await;
@@ -1491,17 +1662,31 @@ impl TransportManager {
         }
         let pc = { session.pc.lock().await.take() };
         if let Some(pc) = pc {
-            let _ = pc.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), pc.close()).await;
         }
-        // 有限重试（仅已知设备且仍启用时）
-        let retries = session.retries.load(Ordering::SeqCst);
-        if retries < 2 && self.settings().enabled {
-            session.retries.fetch_add(1, Ordering::SeqCst);
-            let mgr = GLOBAL_TRANSPORT.get().cloned();
-            if let Some(m) = mgr {
-                let did = session.did.clone();
-                let delay = Duration::from_secs(if retries == 0 { 3 } else { 10 });
-                spawn_delayed_initiate(m, did, delay);
+        // 有限重试：次数跨代次记账（retry_state），上限 3 次、退避 3/10/30s；
+        // 操作员主动断开（suppressed）或 P2P 关闭时不重试。
+        let suppressed = self.suppressed.lock().await.contains(&session.did);
+        if !suppressed && self.settings().enabled {
+            let now = crate::heartbeat::now_secs();
+            let count = {
+                let mut rs = self.retry_state.lock().await;
+                let entry = rs.entry(session.did.clone()).or_insert((0, now));
+                entry.0 += 1;
+                entry.1 = now;
+                entry.0
+            };
+            if count <= 3 {
+                let mgr = GLOBAL_TRANSPORT.get().cloned();
+                if let Some(m) = mgr {
+                    let did = session.did.clone();
+                    let delay = Duration::from_secs(match count {
+                        1 => 3,
+                        2 => 10,
+                        _ => 30,
+                    });
+                    spawn_delayed_initiate(m, did, delay);
+                }
             }
         }
     }
@@ -1512,6 +1697,8 @@ impl TransportManager {
             sessions.remove(did)
         };
         let Some(session) = session else { return };
+        // 操作员关闭抑制自动复活（手动 connect_peer 才清除）。
+        self.suppressed.lock().await.insert(did.to_string());
         if send_bye {
             // bye 在取消前发出（seq 仍可签名）
             if let Some(mgr) = GLOBAL_TRANSPORT.get().cloned() {
@@ -1527,7 +1714,7 @@ impl TransportManager {
         }
         let pc = { session.pc.lock().await.take() };
         if let Some(pc) = pc {
-            let _ = pc.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), pc.close()).await;
         }
     }
 
@@ -1548,17 +1735,17 @@ impl TransportManager {
                         .collect()
                 };
                 for did in dids {
-                    match mgr.peer_manager.get_peer(&did) {
-                        Some(_) => mgr.peer_manager.mark_heartbeat(&did),
-                        None => {
-                            mgr.peer_manager.add_or_update_with_memory(
-                                did.clone(),
-                                format!("P2P 设备 {}", &did[..8.min(did.len())]),
-                                String::new(),
-                                0,
-                            );
-                        }
+                    // 仅保证 peer 记录存在并置 P2P 连通镜像（不刷新 LAN last_seen：
+                    // LAN 健康仍由真实心跳决定，见 effective_addr）。
+                    if mgr.peer_manager.get_peer(&did).is_none() {
+                        mgr.peer_manager.add_or_update_with_memory(
+                            did.clone(),
+                            format!("P2P 设备 {}", &did[..8.min(did.len())]),
+                            String::new(),
+                            0,
+                        );
                     }
+                    mgr.peer_manager.set_p2p_connected(&did, true);
                 }
             }
         });
@@ -1593,6 +1780,16 @@ impl TransportManager {
             }
             _ => {}
         }
+        // 全局 seq 防重放（所有类型统一前置）：验签通过后、任何有副作用处理前。
+        if !self.global_seq_ok(&env).await {
+            eprintln!(
+                "[P2P] 信令 seq 重放/乱序被拒（{} {} seq={}）",
+                env.typ,
+                short_did(&env.from_did),
+                env.seq
+            );
+            return;
+        }
         match env.typ.as_str() {
             "invite" => self.on_invite(&env, pubkey).await,
             "accept" => self.on_accept(&env, pubkey).await,
@@ -1600,19 +1797,29 @@ impl TransportManager {
             "answer" => self.on_answer(&env, pubkey).await,
             "candidate" => self.on_candidate(&env, pubkey).await,
             "cancel" | "bye" => {
-                self.close_session(&env.from_did, false).await;
+                // 会话绑定：bye 只关闭其所属 session_id 的会话，跨代次迟到 bye 无效。
+                let current = { self.sessions.lock().await.get(&env.from_did).cloned() };
+                match current {
+                    Some(s) if s.session_id == env.session_id => {
+                        self.close_session(&env.from_did, false).await;
+                    }
+                    _ => {
+                        eprintln!("[P2P] 迟到/跨代次 bye 被忽略（session 不匹配）");
+                    }
+                }
             }
             _ => {}
         }
     }
 
-    async fn seq_ok(&self, session: &Arc<Session>, env: &Envelope) -> bool {
-        // 全局 seq 跟踪（服务端+客户端双重）+ 会话内严格递增复核
+    /// 全局 (DID, session) seq 防重放（验签后插入，防毒化）。
+    async fn global_seq_ok(&self, env: &Envelope) -> bool {
         let mut tracker = self.seq_tracker.lock().await;
-        if !tracker.check_and_insert(&env.from_did, &env.session_id, env.seq) {
-            return false;
-        }
-        drop(tracker);
+        tracker.check_and_insert(&env.from_did, &env.session_id, env.seq)
+    }
+
+    /// 会话内严格递增复核（全局已在 handle_signal 前置，此处只查会话本地序号）。
+    async fn seq_ok(&self, session: &Arc<Session>, env: &Envelope) -> bool {
         let mut last = session.last_seq_in.lock().await;
         if env.seq <= *last {
             return false;
@@ -1628,10 +1835,10 @@ impl TransportManager {
         };
         let outcome =
             crate::trust::observe(&self.pool, did, &spki, None, crate::heartbeat::now_secs()).await;
-        !matches!(
+        // fail-closed：DB 错误（Failed）同样拒绝准入（重试可恢复，不放行未知状态）。
+        matches!(
             outcome,
-            crate::trust::ObserveOutcome::KeyChanged { .. }
-                | crate::trust::ObserveOutcome::StillRevoked
+            crate::trust::ObserveOutcome::FirstSeen | crate::trust::ObserveOutcome::Known
         )
     }
 
@@ -1641,9 +1848,7 @@ impl TransportManager {
         let existing = { self.sessions.lock().await.get(&from).cloned() };
         if let Some(existing) = existing {
             let st = *existing.state.lock().await;
-            if existing.initiator
-                && (st == P2pState::Signaling || st == P2pState::IceNegotiating)
-            {
+            if existing.initiator && (st == P2pState::Signaling || st == P2pState::IceNegotiating) {
                 // Glare：我方刚发起尚未连通。字典序小者胜：对方 DID 更小则让行
                 // 并取消自方；我方更小则忽略来方（对方的 offer 到达时同样规则）。
                 if from.as_str() < self.my_did.as_str() {
@@ -1656,10 +1861,8 @@ impl TransportManager {
                 return;
             }
         }
-        if !self.observe_peer(&from, &pubkey).await {
-            return;
-        }
-        // 准入：已知跨网络设备，或携带未消耗邀请哈希
+        // 准入先于 observe（防未授权者刷 TOFU 行）：已知跨网络设备，
+        // 或携带未过期且未消耗的邀请哈希（消耗在 offer 到达时原子完成）。
         let invite_hash = env
             .payload
             .get("invite_id_sha256")
@@ -1667,9 +1870,13 @@ impl TransportManager {
             .unwrap_or("")
             .to_string();
         let known = self.get_p2p_peer(&from).await.ok().flatten().is_some();
+        let now = crate::heartbeat::now_secs();
         let invited = {
             let pending = self.pending_invites.lock().await;
-            pending.contains_key(&invite_hash)
+            pending
+                .get(&invite_hash)
+                .map(|exp| *exp >= now)
+                .unwrap_or(false)
         };
         if !known && !invited {
             eprintln!(
@@ -1677,6 +1884,26 @@ impl TransportManager {
                 short_did(&from)
             );
             return;
+        }
+        if !self.observe_peer(&from, &pubkey).await {
+            return;
+        }
+        // 入站会话上限（防 Sybil/responder 僵尸堆积，与出站共用计数）。
+        {
+            let sessions = self.sessions.lock().await;
+            let active = sessions
+                .values()
+                .filter(|s| {
+                    !matches!(
+                        s.eq_state.load(Ordering::SeqCst),
+                        STATE_FAILED | STATE_DISCONNECTED | STATE_CLOSING
+                    )
+                })
+                .count();
+            if active >= 8 {
+                eprintln!("[P2P] 进行中会话已达上限，拒绝入站 invite");
+                return;
+            }
         }
         if !known {
             // 首次连接：记录为跨网络设备（tofu，待用户独立核对指纹确认）
@@ -1691,21 +1918,24 @@ impl TransportManager {
                     None,
                 )
                 .await;
-            let _ = crate::db::save_or_update_user(
-                &self.pool,
-                from.clone(),
-                format!("P2P 设备 {}", &from[..8]),
-                String::new(),
-                true,
-                0,
-            )
-            .await;
-            self.peer_manager.add_or_update_with_memory(
-                from.clone(),
-                format!("P2P 设备 {}", &from[..8]),
-                String::new(),
-                0,
-            );
+            // 已有 LAN 地址的设备不得被空地址覆写（见 import_invite 同款守卫）。
+            if !self.has_lan_addr(&from).await {
+                let _ = crate::db::save_or_update_user(
+                    &self.pool,
+                    from.clone(),
+                    format!("P2P 设备 {}", short_did(&from)),
+                    String::new(),
+                    true,
+                    0,
+                )
+                .await;
+                self.peer_manager.add_or_update_with_memory(
+                    from.clone(),
+                    format!("P2P 设备 {}", short_did(&from)),
+                    String::new(),
+                    0,
+                );
+            }
         }
         let url = self
             .get_p2p_peer(&from)
@@ -1715,6 +1945,10 @@ impl TransportManager {
             .map(|(_, u)| u)
             .unwrap_or_else(|| self.settings().signaling_url.clone());
         let session = self.make_session(&from, pubkey, url, false, env.session_id.clone());
+        // 会话内 seq 基线（invite 为该方向首条）。
+        if !self.seq_ok(&session, env).await {
+            return;
+        }
         self.sessions
             .lock()
             .await
@@ -1722,6 +1956,16 @@ impl TransportManager {
         self.set_session_state(&session, P2pState::IceNegotiating, "invited")
             .await;
         self.sign_and_send(&session, "accept", json!({}));
+        // responder 僵尸回收：30s 内无 offer 则关闭会话（与发起侧看门狗对称）。
+        let mgr = self.clone();
+        let s2 = session.clone();
+        let did2 = from.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if !s2.remote_desc_set.load(Ordering::SeqCst) && !s2.cancelled.load(Ordering::SeqCst) {
+                mgr.close_session(&did2, false).await;
+            }
+        });
     }
 
     async fn session_url_for(&self, _did: &str) -> Option<String> {
@@ -1795,7 +2039,12 @@ impl TransportManager {
         self.set_session_state(&session, P2pState::IceNegotiating, "")
             .await;
         let desc = serde_json::to_value(&local).unwrap_or(json!({}));
-        self.sign_and_send(&session, "offer", json!({ "desc": desc }));
+        // offer 必须回带邀请哈希供 responder 原子消耗（无此则邀请永不消耗、可重用）。
+        let mut offer_payload = json!({ "desc": desc });
+        if let Some(h) = &session.invite_hash {
+            offer_payload["invite_id_sha256"] = json!(h);
+        }
+        self.sign_and_send(&session, "offer", offer_payload);
         let mgr = self.clone();
         let s2 = session.clone();
         tokio::spawn(async move { mgr.complete_connected(&s2).await });
@@ -1819,11 +2068,12 @@ impl TransportManager {
                 }
             }
         }
-        if !self.observe_peer(&from, &pubkey).await {
+        // SDP 校验（整段受签名保护；校验在触碰协议栈与准入副作用前）
+        let desc_v = env.payload.get("desc").cloned().unwrap_or(json!({}));
+        if desc_v.get("type").and_then(|v| v.as_str()) != Some("offer") {
+            eprintln!("[P2P] offer desc.type 非 offer，拒绝");
             return;
         }
-        // SDP 校验（整段受签名保护；校验在触碰协议栈前）
-        let desc_v = env.payload.get("desc").cloned().unwrap_or(json!({}));
         let sdp_text = desc_v
             .get("sdp")
             .and_then(|v| v.as_str())
@@ -1833,7 +2083,7 @@ impl TransportManager {
             eprintln!("[P2P] offer SDP 被拒（{}）: {e}", short_did(&from));
             return;
         }
-        // 邀请消耗 / 已知设备准入。
+        // 准入（先判资格，不消耗）：已知设备，或携带未过期邀请哈希。
         let invite_hash = env
             .payload
             .get("invite_id_sha256")
@@ -1841,21 +2091,40 @@ impl TransportManager {
             .unwrap_or("")
             .to_string();
         let known = self.get_p2p_peer(&from).await.ok().flatten().is_some();
+        let now = crate::heartbeat::now_secs();
+        let invite_valid = {
+            let pending = self.pending_invites.lock().await;
+            pending
+                .get(&invite_hash)
+                .map(|exp| *exp >= now)
+                .unwrap_or(false)
+        };
+        if !invite_hash.is_empty() && !invite_valid {
+            eprintln!(
+                "[P2P] offer 邀请哈希无效/已消耗/已过期 {}",
+                short_did(&from)
+            );
+            return;
+        }
+        if invite_hash.is_empty() && !known {
+            eprintln!("[P2P] offer 被拒：未知设备且无邀请 {}", short_did(&from));
+            return;
+        }
+        if !self.observe_peer(&from, &pubkey).await {
+            return;
+        }
+        // 准入通过后原子消耗邀请（一次性）。
         if !invite_hash.is_empty() {
             let mut pending = self.pending_invites.lock().await;
-            let now = crate::heartbeat::now_secs();
             match pending.get(&invite_hash) {
                 Some(exp) if *exp >= now => {
                     pending.remove(&invite_hash);
                 }
                 _ => {
-                    eprintln!("[P2P] offer 邀请哈希无效/已消耗 {}", short_did(&from));
+                    eprintln!("[P2P] offer 邀请哈希已被消耗 {}", short_did(&from));
                     return;
                 }
             }
-        } else if !known {
-            eprintln!("[P2P] offer 被拒：未知设备且无邀请 {}", short_did(&from));
-            return;
         }
         // 会话：复用 invite 建的 responder 会话（session_id 必须一致），否则新建。
         let session = match self.sessions.lock().await.get(&from).cloned() {
@@ -1865,12 +2134,26 @@ impl TransportManager {
                 return;
             }
             _ => {
+                // 无可复用会话：若有非终态旧会话（如 initiator 已连通）先关闭再新建，
+                // 杜绝双 PC/双桥幽灵共存与 registry 任意命中。
+                let stale = { self.sessions.lock().await.get(&from).cloned() };
+                if let Some(old) = stale {
+                    let st = *old.state.lock().await;
+                    if !st.is_terminal() {
+                        self.close_session(&from, true).await;
+                    }
+                }
                 let url = self.settings().signaling_url.clone();
                 let s = self.make_session(&from, pubkey, url, false, env.session_id.clone());
                 self.sessions.lock().await.insert(from.clone(), s.clone());
                 s
             }
         };
+        // 重复 offer 守卫：remote desc 已设置（首 offer 已处理）则丢弃迟到重复。
+        if session.remote_desc_set.load(Ordering::SeqCst) {
+            eprintln!("[P2P] 重复 offer 被忽略（session 已有 remote desc）");
+            return;
+        }
         if !self.seq_ok(&session, env).await {
             return;
         }
@@ -1950,6 +2233,10 @@ impl TransportManager {
             return;
         }
         let desc_v = env.payload.get("desc").cloned().unwrap_or(json!({}));
+        if desc_v.get("type").and_then(|v| v.as_str()) != Some("answer") {
+            eprintln!("[P2P] answer desc.type 非 answer，拒绝");
+            return;
+        }
         let sdp_text = desc_v
             .get("sdp")
             .and_then(|v| v.as_str())
@@ -1986,6 +2273,12 @@ impl TransportManager {
             _ => return,
         };
         if !self.seq_ok(&session, env).await {
+            return;
+        }
+        // bind 强制：候选必须绑定到本会话 offer（防跨会话候选拼接注入）。
+        let expected_bind = session.bind.read().map(|g| g.clone()).unwrap_or_default();
+        if env.bind != expected_bind {
+            eprintln!("[P2P] candidate bind 与本会话 offer 不匹配，拒绝");
             return;
         }
         let cand_v = env.payload.get("candidate").cloned().unwrap_or(json!({}));

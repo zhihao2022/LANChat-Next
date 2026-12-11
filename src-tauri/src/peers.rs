@@ -38,6 +38,10 @@ pub struct Peer {
     /// P2P 失败原因代码（后端稳定枚举）。
     #[serde(default)]
     pub p2p_reason: String,
+    /// P2P 会话是否连通（双通道存活分离：LAN 心跳存活与 P2P 存活互不覆盖，
+    /// 见 effective_addr 的 LAN 健康判定）。不序列化给前端。
+    #[serde(skip)]
+    pub p2p_connected: bool,
 }
 
 // 全局在线用户列表
@@ -88,6 +92,7 @@ impl PeerManager {
                 transport_type: "lan".to_string(),
                 p2p_state: String::new(),
                 p2p_reason: String::new(),
+                p2p_connected: false,
             };
             peers.insert(id, peer);
         }
@@ -155,6 +160,7 @@ impl PeerManager {
                 transport_type: "lan".to_string(),
                 p2p_state: String::new(),
                 p2p_reason: String::new(),
+                p2p_connected: false,
             };
             println!(
                 "[peers] 添加新用户: {} ({}) - 可用内存: {} MB",
@@ -213,8 +219,8 @@ impl PeerManager {
                     continue;
                 }
                 // P2P-only 在线不总是伴随心跳；已连通 P2P 会话跳过心跳离线判定
-                //（保活由 transport 的 mark_heartbeat 负责）。
-                if crate::transport::is_connected_global(id) {
+                // （在线可见性由 p2p_connected 镜像负责，不刷新 LAN 时间戳）。
+                if peer.p2p_connected || crate::transport::is_connected_global(id) {
                     peer.missed_beats = 0;
                     continue;
                 }
@@ -233,6 +239,19 @@ impl PeerManager {
             }
         }
         offline
+    }
+
+    /// 设置 P2P 通道连通镜像（不触碰 LAN 心跳时间戳；双通道存活分离）。
+    /// 连通时同时清离线位（对端可见在线），断开后离线判定恢复心跳语义。
+    pub fn set_p2p_connected(&self, id: &str, connected: bool) {
+        if let Ok(mut peers) = self.peers.write() {
+            if let Some(peer) = peers.get_mut(id) {
+                peer.p2p_connected = connected;
+                if connected {
+                    peer.is_offline = false;
+                }
+            }
+        }
     }
 
     pub fn force_mark_offline(&self, id: &str) {
@@ -255,7 +274,7 @@ impl PeerManager {
 
         if let Ok(mut peers) = self.peers.write() {
             for peer in peers.values_mut() {
-                if crate::transport::is_connected_global(&peer.id) {
+                if peer.p2p_connected || crate::transport::is_connected_global(&peer.id) {
                     continue;
                 }
                 let time_since_seen = now.saturating_sub(peer.last_seen);
@@ -291,7 +310,14 @@ impl PeerManager {
     // 获取所有在线用户（过滤掉离线的）
     pub fn get_active_peers(&self) -> Vec<Peer> {
         match self.peers.read() {
-            Ok(peers) => peers.values().filter(|p| !p.is_offline).cloned().collect(),
+            Ok(peers) => {
+                let mut out: Vec<Peer> =
+                    peers.values().filter(|p| !p.is_offline).cloned().collect();
+                for p in out.iter_mut() {
+                    enrich_peer_transport(p);
+                }
+                out
+            }
             Err(_) => Vec::new(),
         }
     }
@@ -339,6 +365,7 @@ mod tests {
                 transport_type: "lan".to_string(),
                 p2p_state: String::new(),
                 p2p_reason: String::new(),
+                p2p_connected: false,
             },
         );
     }

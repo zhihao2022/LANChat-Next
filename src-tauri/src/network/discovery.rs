@@ -558,6 +558,9 @@ async fn handle_heartbeat(
 
         // 扔进后台执行，不要阻挡 UDP 监听其他用户的广播！
         tokio::spawn(async move {
+            // 经 transport 解析（force_p2p 时走桥，auto 时健康 LAN 优先）。
+            let peer_addr_clone =
+                crate::transport::resolve_addr_for(&peer_id_clone, &peer_addr_clone);
             if let Err(e) = crate::network::messaging::resend_pending_messages(
                 &pool_clone,
                 &peer_id_clone,
@@ -704,12 +707,17 @@ pub async fn start_listening(
                 // 对端再扫一轮 pending（在途互斥防重入）。
                 if tick_count.is_multiple_of(30) {
                     for peer in peer_manager.get_all_peers() {
-                        if peer.is_offline || peer.addr.is_empty() {
+                        if peer.is_offline {
+                            continue;
+                        }
+                        // 经 transport 解析：P2P-only（addr 空）周期补发同样覆盖。
+                        let paddr =
+                            crate::transport::resolve_addr_for(&peer.id, &peer.addr);
+                        if paddr.is_empty() {
                             continue;
                         }
                         let pool_c = pool.clone();
                         let pid = peer.id.clone();
-                        let paddr = peer.addr.clone();
                         #[cfg(feature = "desktop")]
                         let app_c = app.clone();
                         #[cfg(not(feature = "desktop"))]

@@ -238,6 +238,10 @@ where
         let Some(req_lines) = read_head(&mut client_buf, head_timeout).await? else {
             break;
         };
+        // 首行即空行（畸形/探测流量）：空头无请求行，直接关连接不转发。
+        if req_lines.is_empty() {
+            break;
+        }
         let req_close = head_wants_close(&req_lines);
         let upgrade = head_is_upgrade(&req_lines);
 
@@ -265,6 +269,9 @@ where
             else {
                 break 'outer;
             };
+            if lines.is_empty() {
+                break 'outer;
+            }
             let st = status_of(&lines);
             // read_head 不包含结尾空行，转发时必须补上 \r\n，
             // 否则客户端 HTTP 解析器永远等不到头结束（keep-alive 死锁）。
@@ -369,6 +376,10 @@ where
 }
 
 fn head_header_value(lines: &[Vec<u8>], name: &str) -> Option<String> {
+    // 空头（首行即空行，read_head 返回空 vec）不得切片 panic：release 下 panic=abort。
+    if lines.len() <= 1 {
+        return None;
+    }
     let prefix = format!("{}:", name.to_ascii_lowercase());
     for line in &lines[1..] {
         let s = String::from_utf8_lossy(line);
@@ -880,6 +891,21 @@ mod tests {
         );
         drop(client_peer);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proxy).await;
+    }
+
+    #[tokio::test]
+    async fn empty_first_line_does_not_panic_and_closes() {
+        // 回归：首行即空行时 read_head 返回空 vec，head_header_value 切片曾 panic
+        // （release panic=abort 下为远程可触发的整进程崩溃）。
+        let key = [7u8; 32];
+        let did = "A".repeat(52);
+        let signed = sign_peer_did_value(&key, &did, crate::heartbeat::now_secs(), &[4u8; 16]);
+        let (client, mut client_peer) = tokio::io::duplex(4096);
+        let (upstream, _upstream_peer) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(async move { proxy_stream(client, upstream, &signed).await });
+        client_peer.write_all(b"\r\n").await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), proxy).await;
+        assert!(res.is_ok(), "空头不应 panic/挂起: {res:?}");
     }
 
     #[test]

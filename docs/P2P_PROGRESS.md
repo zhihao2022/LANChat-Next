@@ -26,10 +26,26 @@
 3. mTLS 探针竞态：客户端 Finished 飞行滞留 rustls 缓冲 → 探针显式 flush + shutdown + 700ms 排空宽限。
 4. DcStream 写泵：`send()` 仅入队不等送达，EOF 立即 close 丢弃在途小帧（WS 认证/文本首当其冲）→ close 前等 `outstanding_bytes` 归零（上限 3s）；同时去掉可能误报错的 `writable()` 预检。
 
+## 实现后审查与修复（已完成）
+
+四路独立静态审查（协议与身份认证：无 P0；并发与资源：2×P0；业务兼容性：2×P0；前端与 Android：5×P1）发现并已修复：
+
+- tls_proxy 空头帧切片 panic（release panic=abort 下可远程触发整进程崩溃，基线既有）→ 守卫 + 空头关连接 + 回归测试。
+- 会话代次未强制（断开竞态启桥/双生会话/覆写未关旧 PC）→ session_current 复核、bridge_addr 锁内创建、插入复查、create_pc 覆写守卫、teardown 代次校验。
+- 重试计数跨代重置（无限重试风暴）→ retry_state 跨代记账（上限 3 次 3/10/30s）、操作员断开抑制集、initiated 前 enabled/trust 复核。
+- 邀请从不消耗（offer 未回带哈希→可重用 bearer）→ offer 回带 invite_hash、准入在消耗前校验过期、observe 后原子消耗；invite/bye 全局 seq 前置 + bye 会话绑定；responder 30s 僵尸回收；候选 bind 强制（发起方 offer 签名时同步落盘 bind）。
+- 候选/SDP 校验差分（尾随 typ 掩盖 relay、SOCKS 大小写、IPv4-mapped 环回、SDP 内嵌候选未校验、重复 setup）→ 严格位置校验 + 全量策略复用至内嵌候选 + 大小写不敏感拒绝；desc.type 校验；SeqTracker 改有序淘汰。
+- 桌面 send_file 两处后端纠正覆写桥地址（P2P-only 文件必败）→ 纠正后重新解析；upload_file_internal 的 is_online 纳入 P2P 连通、空地址守卫。
+- 双通道存活分离：P2P 保活不再刷新 LAN last_seen（新 p2p_connected 镜像位），effective_addr 按心跳新鲜度判 LAN 健康；force_p2p 无桥不再回退 LAN；discovery 两处补发触发改走 effective_addr（P2P-only 周期补发不再被空地址跳过）。
+- 邀请导入/首次连接不再覆写已有 LAN 地址；web 与桌面删除用户均清理 P2P 会话与设备记录；trust 换钥路径同步关会话；observe 准入改 fail-closed 且准入先于 observe。
+- 信令服务：per-DID 会话上限（16）、desc.sdp 大小检查路径修正、WS 库层帧上限；客户端 auth_ok 传播、退避按存活时长重置、60s 读超时、有界队列。
+- 前端：失败徽章与有效路径解耦、头部徽章按真实状态显示、导入指纹去连字符防双重格式化、加载失败禁保存、Android 前台提示文案、选择器 cssEscape 补齐；状态视图移除 bridge_addr 暴露面。
+- CI：release 增加 Linux 信令任务（产物随发布）与 rust-tests 的 signaling check；发布说明补 P2P 条目与信令资产行。
+
+修复后门禁：fmt/clippy 三口径干净、web 测试 142 passed、node --check 三 JS 文件通过、双实例 e2e 复测 21/21 PASS。
+
 ## 进行中
 
-- [ ] 实现后四路静态审查（网络协议与身份认证 / Rust 并发与资源 / 业务兼容性 / 前端及 Android）。
-- [ ] 审查修复 + 交叉复核 + 动态复测（正常/安全负例/异常恢复/性能）。
 - [ ] push、`feature/p2p` CI（Windows x64/ARM64 + Android + Linux 信令）、合并 main、tag `v0.3.0-beta.1` 发布 Pre-release。
 
 ## 待决/风险

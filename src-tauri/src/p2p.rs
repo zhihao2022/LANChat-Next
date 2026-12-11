@@ -121,7 +121,10 @@ impl DcStream {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                             if dc2.send(BytesMut::from(&buf[..n])).await.is_err() {
-                                eprintln!("[P2P-DC] id={dc_id} 写泵 send 失败，关闭通道（{} 字节未送达）", n);
+                                eprintln!(
+                                    "[P2P-DC] id={dc_id} 写泵 send 失败，关闭通道（{} 字节未送达）",
+                                    n
+                                );
                                 break;
                             } else if debug {
                                 eprintln!("[P2P-DC] id={dc_id} write sent {n}B");
@@ -276,12 +279,6 @@ pub fn pair_is_direct(pair: &Option<(String, String, String, String)>) -> bool {
         Some((lt, _, rt, _)) => lt != "relay" && rt != "relay",
         None => false,
     }
-}
-
-/// 协商出的最大消息尺寸（无则 None）。分帧取 min(16KiB, 此值)。
-pub async fn max_message_size(pc: &Arc<dyn PeerConnection>) -> Option<u32> {
-    let sctp = pc.sctp().await?;
-    sctp.max_message_size().await.ok()
 }
 
 #[cfg(test)]

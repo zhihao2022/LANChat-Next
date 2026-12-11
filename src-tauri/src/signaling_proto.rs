@@ -224,6 +224,8 @@ pub fn bind_for_offer(offer_sig_b64: &str) -> Result<String, String> {
 #[derive(Default)]
 pub struct SeqTracker {
     last: HashMap<(String, String), u64>,
+    /// 插入顺序队列（有序淘汰最旧条目，避免整表清空被单个洪泛者触发窗内重放）。
+    order: std::collections::VecDeque<(String, String)>,
 }
 
 impl SeqTracker {
@@ -233,15 +235,26 @@ impl SeqTracker {
 
     /// 返回 true 表示 seq 新鲜且已记录；false 表示重放/乱序（须拒绝）。
     pub fn check_and_insert(&mut self, from_did: &str, session_id: &str, seq: u64) -> bool {
-        if self.last.len() > 8192 {
-            // 有界防内存耗尽：会话短命，整表清理的可接受代价是窗口内
-            // 重放需重新通过验签+状态机（invites 已消耗、会话已结束）。
-            self.last.clear();
-        }
         let key = (from_did.to_string(), session_id.to_string());
         match self.last.get(&key) {
             Some(&last) if seq <= last => false,
-            _ => {
+            Some(_) => {
+                self.last.insert(key, seq);
+                true
+            }
+            None => {
+                if self.last.len() > 8192 {
+                    // 有界淘汰最旧的 4096 条（会话短命，被淘汰条目对应会话多已结束，
+                    // 窗内重放仍须过验签+状态机+邀请消耗）。
+                    for _ in 0..4096 {
+                        if let Some(old) = self.order.pop_front() {
+                            self.last.remove(&old);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.order.push_back(key.clone());
                 self.last.insert(key, seq);
                 true
             }
@@ -441,11 +454,12 @@ pub fn validate_sdp(sdp: &str, is_offer: bool) -> Result<String, String> {
     }
     let mut m_application = 0usize;
     let mut fingerprints: Vec<String> = Vec::new();
-    let mut setup: Option<String> = None;
-    let mut has_ufrag = false;
-    let mut has_pwd = false;
+    let mut setups: Vec<String> = Vec::new();
+    let mut ufrag_count = 0usize;
+    let mut pwd_count = 0usize;
     for raw_line in sdp.split('\n') {
         let line = raw_line.trim_end_matches('\r');
+        let lower = line.to_ascii_lowercase();
         if let Some(rest) = line.strip_prefix("m=") {
             let kind = rest.split_whitespace().next().unwrap_or("");
             if kind == "application" {
@@ -453,18 +467,25 @@ pub fn validate_sdp(sdp: &str, is_offer: bool) -> Result<String, String> {
             } else {
                 return Err("SDP 含非 application 的 m 段".into());
             }
-        } else if let Some(fp) = line.strip_prefix("a=fingerprint:") {
+        } else if let Some(fp) = lower.strip_prefix("a=fingerprint:") {
             fingerprints.push(fp.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("a=setup:") {
-            setup = Some(v.trim().to_string());
-        } else if line.starts_with("a=ice-ufrag:") {
-            has_ufrag = true;
-        } else if line.starts_with("a=ice-pwd:") {
-            has_pwd = true;
-        } else if line == "a=ice-lite" {
+        } else if let Some(v) = lower.strip_prefix("a=setup:") {
+            setups.push(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("a=ice-ufrag:") {
+            if !v.trim().is_empty() {
+                ufrag_count += 1;
+            }
+        } else if let Some(v) = lower.strip_prefix("a=ice-pwd:") {
+            if !v.trim().is_empty() {
+                pwd_count += 1;
+            }
+        } else if lower == "a=ice-lite" {
             return Err("SDP 为 ice-lite（拒绝）".into());
-        } else if line.starts_with("a=candidate:") && line_contains_relay_typ(line) {
-            return Err("SDP 含 relay 候选（拒绝）".into());
+        } else if lower.starts_with("a=candidate:") {
+            // 内嵌候选与 trickle 同一策略校验（防校验器/栈解析差异绕过 relay 等禁项）；
+            // SDP 内环回候选一律拒绝（同机测试走 trickle 的 allow_loopback 通道）。
+            let cand = &line[2..];
+            validate_candidate(cand, false).map_err(|e| format!("SDP 内嵌候选非法: {e}"))?;
         }
     }
     if m_application != 1 {
@@ -480,12 +501,15 @@ pub fn validate_sdp(sdp: &str, is_offer: bool) -> Result<String, String> {
     if !valid_fp_hex(hex_part) {
         return Err("fingerprint 格式非法".into());
     }
-    if !has_ufrag || !has_pwd {
-        return Err("SDP 缺 ICE 凭据".into());
+    if ufrag_count != 1 || pwd_count != 1 {
+        return Err("SDP ICE 凭据数量非法".into());
     }
-    match (is_offer, setup.as_deref()) {
-        (true, Some("actpass")) => {}
-        (false, Some("active" | "passive")) => {}
+    if setups.len() != 1 {
+        return Err("SDP setup 数量非法".into());
+    }
+    match (is_offer, setups[0].as_str()) {
+        (true, "actpass") => {}
+        (false, "active" | "passive") => {}
         _ => return Err("SDP setup 角色非法".into()),
     }
     Ok(fp.clone())
@@ -498,16 +522,6 @@ fn valid_fp_hex(s: &str) -> bool {
         && parts
             .iter()
             .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-fn line_contains_relay_typ(line: &str) -> bool {
-    let toks: Vec<&str> = line.split_whitespace().collect();
-    for i in 0..toks.len().saturating_sub(1) {
-        if toks[i] == "typ" {
-            return toks[i + 1] == "relay";
-        }
-    }
-    false
 }
 
 fn ip_allowed(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
@@ -534,6 +548,10 @@ fn ip_allowed(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
             true
         }
         IpAddr::V6(v6) => {
+            // IPv4-mapped 按内嵌 v4 规则审（防 ::ffff:127.0.0.1 绕过环回禁令）。
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return ip_allowed(IpAddr::V4(v4), allow_loopback);
+            }
             if v6.is_loopback() {
                 return allow_loopback;
             }
@@ -582,21 +600,35 @@ pub fn validate_candidate(cand: &str, allow_loopback: bool) -> Result<(), String
     if toks.iter().any(|t| t.eq_ignore_ascii_case("tcptype")) {
         return Err("拒绝 tcp 候选".into());
     }
-    let mut typ: Option<&str> = None;
+    // 严格位置校验（与栈解析器固定位置对齐，防重复 typ/尾随 token causing differential）：
+    // typ 必须恰出现一次且在索引 6，其值在索引 7；任意位置出现 relay 字样一律拒绝。
+    if toks
+        .iter()
+        .filter(|t| t.eq_ignore_ascii_case("typ"))
+        .count()
+        != 1
+    {
+        return Err("候选 typ 字段必须恰出现一次".into());
+    }
+    if toks.iter().any(|t| t.eq_ignore_ascii_case("relay")) {
+        return Err("拒绝 relay 候选".into());
+    }
+    if !toks[6].eq_ignore_ascii_case("typ") {
+        return Err("候选 typ 不在固定位置".into());
+    }
+    match toks[7].to_ascii_lowercase().as_str() {
+        "host" | "srflx" | "prflx" => {}
+        _ => return Err("候选类型非法".into()),
+    }
+    // raddr 只认首个出现（与栈的 first-pair 解析对齐，后置 raddr 不得掩盖首个）。
     let mut raddr: Option<&str> = None;
     let mut i = 0;
     while i + 1 < toks.len() {
-        match toks[i] {
-            "typ" => typ = Some(toks[i + 1]),
-            "raddr" => raddr = Some(toks[i + 1]),
-            _ => {}
+        if toks[i].eq_ignore_ascii_case("raddr") {
+            raddr = Some(toks[i + 1]);
+            break;
         }
         i += 1;
-    }
-    match typ {
-        Some("host" | "srflx" | "prflx") => {}
-        Some("relay") => return Err("拒绝 relay 候选".into()),
-        _ => return Err("候选类型非法".into()),
     }
     let ip: std::net::IpAddr = toks[4]
         .parse()
@@ -833,6 +865,20 @@ mod tests {
         assert!(validate_sdp(&relay, true).is_err());
         // offer 角色错误（active）拒绝。
         assert!(validate_sdp(&fp_sdp("active", ""), true).is_err());
+        // 重复 setup 拒绝（last-wins 差分）。
+        assert!(validate_sdp(&fp_sdp("actpass", "a=setup:active\r\n"), true).is_err());
+        // 大写 TYP relay 内嵌候选拒绝（栈固定位置解析差分）。
+        let upper = fp_sdp(
+            "actpass",
+            "a=candidate:1 1 udp 1 8.8.8.8 60000 TYP relay raddr 192.168.1.2 rport 5000\r\n",
+        );
+        assert!(validate_sdp(&upper, true).is_err());
+        // 内嵌环回候选拒绝（allow_loopback 不适用于 SDP）。
+        let loop_c = fp_sdp(
+            "actpass",
+            "a=candidate:1 1 udp 1 127.0.0.1 60000 typ host\r\n",
+        );
+        assert!(validate_sdp(&loop_c, true).is_err());
     }
 
     #[test]
@@ -863,6 +909,23 @@ mod tests {
         assert!(validate_candidate("candidate:1 1 udp 1 127.0.0.1 60000 typ host", true).is_ok());
         assert!(validate_candidate("candidate:1 1 udp 1 abc.local 60000 typ host", true).is_err());
         assert!(validate_candidate("candidate:1 1 udp 1 224.0.0.1 60000 typ host", true).is_err());
+        // 尾随第二个 typ 掩盖首个 relay（位置差分）必须拒绝。
+        assert!(validate_candidate(
+            "candidate:1 1 udp 1 8.8.8.8 60000 typ relay raddr 192.168.1.2 rport 1 typ host",
+            false
+        )
+        .is_err());
+        // IPv4-mapped 环回按 v4 规则拒绝（非 allow 模式）。
+        assert!(
+            validate_candidate("candidate:1 1 udp 1 ::ffff:127.0.0.1 60000 typ host", false)
+                .is_err()
+        );
+        // 首个 raddr 环回不得被后置良性 raddr 掩盖。
+        assert!(validate_candidate(
+            "candidate:1 1 udp 1 8.8.8.8 60000 typ srflx raddr 127.0.0.1 rport 1 raddr 192.168.1.2",
+            false
+        )
+        .is_err());
     }
 
     #[test]
