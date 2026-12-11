@@ -8,6 +8,15 @@ function cssEscape(value) {
   return window.CSS && CSS.escape ? CSS.escape(s) : s;
 }
 
+// Tauri invoke 的拒绝值是后端 Err(String) 本身（纯字符串，没有 .message）。
+// 历史代码对字符串取 e.message 得到 "undefined"，吞掉了后端真实错误
+// （如「请先确认对方设备…」）。统一走 errText 提取可读错误文本。
+function errText(e) {
+  if (!e) return "未知错误";
+  if (typeof e === "string") return e;
+  return e.message || String(e);
+}
+
 async function apiGetMyName() {
   const tauri = getTauri();
 
@@ -478,7 +487,7 @@ async function apiSendFile(peerId, peerAddr, file, filePath) {
       }
     } catch (e) {
       console.error("[JS-API] 文件发送失败:", e);
-      throw new Error("发送失败: " + e.message);
+      throw new Error("发送失败: " + errText(e));
     }
   } else {
     // Web 模式（浏览器）无法出示 mTLS 客户端证书，不能直连对端的 mTLS 端口。

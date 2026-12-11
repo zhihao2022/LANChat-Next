@@ -355,7 +355,7 @@ function initChat() {
             await scrollToBottom();
           } catch (e) {
             console.error("[UI] SAF 文件发送失败:", e);
-            alert("文件发送失败: " + e.message);
+            alert("文件发送失败: " + errText(e));
           }
         });
         console.log("[UI] SAF 文件选择器监听已注册");
@@ -379,6 +379,60 @@ function initChat() {
 }
 
 // 打开聊天
+// 本机设备指纹分组展示（与对端徽章同格式，供两台设备互相比对）。
+function formatFingerprint(did) {
+  const chars = String(did || "").split("");
+  const groups = [];
+  for (let i = 0; i < chars.length; i += 4) {
+    groups.push(chars.slice(i, i + 4).join(""));
+  }
+  return groups.join("-");
+}
+
+// 发送前信任确认：已确认直接放行；未确认时弹窗展示对方指纹并引导比对，
+// 用户确认后落库信任再继续发送；取消则中止发送（不产生半截记录）。
+async function ensurePeerConfirmed(peer) {
+  if (!peer || !peer.id) return false;
+  let info = null;
+  try {
+    info = await apiGetPeerTrust(peer.id);
+  } catch (e) {
+    // 查询失败时按未确认处理，弹窗仍可尝试确认。
+  }
+  if (info && info.state === "trusted") return true;
+  if (info && info.state === "unknown") {
+    alert("尚未发现该设备：请确认双方连接同一局域网且对方已打开 LANChat，等待设备列表出现对方后重试。");
+    return false;
+  }
+  const fp = (info && info.short_fingerprint) || peer.id;
+  let myFp = "";
+  try {
+    myFp = formatFingerprint(await apiGetMyId());
+  } catch (e) {
+    // 本机指纹仅作弹窗提示，取不到不阻断确认流程。
+  }
+  const revokedNote =
+    info && info.state === "revoked"
+      ? "\n注意：该设备此前已被撤销（可能更换过密钥），确认后将重新信任当前指纹。"
+      : "";
+  return await new Promise((resolve) => {
+    showConfirm(
+      `对方「${peer.name || peer.id}」的设备指纹: ${fp}${myFp ? `\n本机指纹: ${myFp}` : ""}\n请在对方设备的「设置」中查看其本机指纹，核对一致后再确认。${revokedNote}`,
+      async () => {
+        try {
+          await apiConfirmPeer(peer.id);
+          await refreshPeerTrustBadge(peer);
+          resolve(true);
+        } catch (e) {
+          alert("确认设备失败: " + errText(e));
+          resolve(false);
+        }
+      },
+      () => resolve(false),
+    );
+  });
+}
+
 // 信任状态徽章：未确认（TOFU）时仅文本可用，文件传输被门禁拒绝；
 // 点击后展示设备指纹供用户与对端设备比对，确认后恢复文件传输。
 async function refreshPeerTrustBadge(peer) {
@@ -406,7 +460,7 @@ async function refreshPeerTrustBadge(peer) {
     badge.onclick = () => {
       const fp = info.short_fingerprint || peer.id;
       showConfirm(
-        `该设备的指纹为: ${fp}。请在对方设备上核对一致后再确认,确认后即可互传文件。`,
+        `该设备的指纹为: ${fp}。请在对方设备的「设置」中查看其本机指纹，核对一致后再确认,确认后即可互传文件。`,
         async () => {
           await apiConfirmPeer(peer.id);
           await refreshPeerTrustBadge(peer);
@@ -602,7 +656,7 @@ async function sendMessage() {
     await scrollToBottom();
   } catch (e) {
     console.error("[UI] 发送异常:", e);
-    alert("发送失败: " + e.message);
+    alert("发送失败: " + errText(e));
   }
 }
 
@@ -1201,7 +1255,8 @@ function createMessageElement(message, isSent) {
             }
           }
         } catch (e) {
-          console.error("[UI] 请求文件失败:", e.message);
+          console.error("[UI] 请求文件失败:", e);
+          alert("接收文件失败: " + errText(e));
         }
       });
     } else if (message.file_status === "sent" || message.file_status === "accepted" || message.file_status === "offering" || message.file_status === "uploading" || message.file_status === "pending") {
@@ -1214,7 +1269,7 @@ function createMessageElement(message, isSent) {
               try {
                 await apiOpenFileInAndroid(message.file_path);
               } catch (e) {
-                alert("打开失败: " + e.message);
+                alert("打开失败: " + errText(e));
               }
             });
             const shareBtn = document.createElement("button");
@@ -1227,7 +1282,7 @@ function createMessageElement(message, isSent) {
               try {
                 await apiShareFileToOtherApp(message.file_path);
               } catch (e) {
-                alert("分享失败: " + e.message);
+                alert("分享失败: " + errText(e));
               }
             });
             const row = document.createElement("div");
@@ -1776,6 +1831,8 @@ async function sendFileByPath(filePath) {
   if (!window.currentChatPeer) return;
   const tauri = window.__TAURI__;
   if (!tauri) return;
+  // 发送前确认该对端已被信任（未确认时弹窗核对指纹；取消则不发送）。
+  if (!(await ensurePeerConfirmed(window.currentChatPeer))) return;
 
   try {
     let actualPath = filePath;
@@ -1795,7 +1852,7 @@ async function sendFileByPath(filePath) {
     await loadChatHistory(window.currentChatPeer.id, true);
     await scrollToBottom();
   } catch (e) {
-    alert("文件发送失败: " + e.message);
+    alert("文件发送失败: " + errText(e));
     await loadChatHistory(window.currentChatPeer.id, true);
   }
 }
@@ -1803,6 +1860,9 @@ async function sendFileByPath(filePath) {
 // 发送文件
 async function sendFile(file) {
   if (!window.currentChatPeer) return;
+  // 发送前确认该对端已被信任（未确认时弹窗核对指纹；取消则不发送，
+  // 避免文件选择后被后端门禁静默拒绝、界面无任何反馈）。
+  if (!(await ensurePeerConfirmed(window.currentChatPeer))) return;
 
   const tauri = window.__TAURI__;
 
@@ -1833,7 +1893,7 @@ async function sendFile(file) {
           await tauri.fs.remove(tempFilePath);
         } catch (e) {}
       } catch (e) {
-        alert("文件发送失败: " + e.message);
+        alert("文件发送失败: " + errText(e));
       }
     } else {
       try {
@@ -1846,7 +1906,7 @@ async function sendFile(file) {
         await scrollToBottom();
       } catch (e) {
         console.error("[UI] 文件发送失败:", e);
-        alert("文件发送失败: " + e.message);
+        alert("文件发送失败: " + errText(e));
       }
     }
   } else {
@@ -1863,7 +1923,7 @@ async function sendFile(file) {
       await scrollToBottom();
     } catch (e) {
       console.error("[UI] ✗ 文件发送失败:", e);
-      alert("文件发送失败: " + e.message);
+      alert("文件发送失败: " + errText(e));
       await loadChatHistory(window.currentChatPeer.id, true);
     }
   }
@@ -2071,7 +2131,7 @@ async function downloadFile(fileId, fileName) {
     );
   } catch (e) {
     console.error("[UI] 下载文件失败:", e);
-    alert("下载失败: " + e.message);
+    alert("下载失败: " + errText(e));
   }
 }
 
@@ -2089,7 +2149,7 @@ async function openFileLocation(filePath) {
     console.log("[UI] ✓ 打开文件位置:", filePath);
   } catch (e) {
     console.error("[UI] 打开文件位置失败:", e);
-    alert("打开文件位置失败: " + e.message);
+    alert("打开文件位置失败: " + errText(e));
   }
 }
 
@@ -2160,6 +2220,15 @@ function initSettings() {
         initialDlPath = downloadPathInput.value;
         autoDownloadToggle.checked = settings.auto_download !== false;
         initialAutoDl = autoDownloadToggle.checked;
+        // 本机设备指纹：与对方在聊天头看到的指纹互相比对确认。
+        const fpEl = document.getElementById("my-fingerprint");
+        if (fpEl) {
+          try {
+            fpEl.textContent = formatFingerprint(await apiGetMyId());
+          } catch (e) {
+            fpEl.textContent = "获取失败，请重试打开设置";
+          }
+        }
       } catch (e) {
         settingsErrorMsg.textContent = "加载设置失败: " + e.message;
       }
@@ -3494,7 +3563,7 @@ async function deleteSelectedMessages() {
     exitSelectMode();
   } catch (e) {
     console.error("[UI] 删除消息失败:", e);
-    alert("删除消息失败: " + e.message);
+    alert("删除消息失败: " + errText(e));
   }
 }
 
@@ -3537,7 +3606,7 @@ function initLongPressSelectMode() {
 // ==========================================
 // 1. 完全独立的二次确认弹窗工具函数
 // ==========================================
-function showConfirm(message, onOk) {
+function showConfirm(message, onOk, onCancel) {
   const overlay = document.createElement("div");
   overlay.className = "confirm-dialog-overlay";
 
@@ -3564,8 +3633,11 @@ function showConfirm(message, onOk) {
 
   document.body.appendChild(overlay);
 
-  // 取消:直接移除 DOM
-  document.getElementById("confirm-cancel").onclick = () => overlay.remove();
+  // 取消:直接移除 DOM（并通知调用方，等待型调用据此结束）
+  document.getElementById("confirm-cancel").onclick = () => {
+    overlay.remove();
+    if (onCancel) onCancel();
+  };
 
   // 确定:拦截处理状态,并执行传入的 onOk 回调
   document.getElementById("confirm-ok").onclick = async () => {
@@ -3576,7 +3648,7 @@ function showConfirm(message, onOk) {
       await onOk(); // 这里才真正执行删除动作
     } catch (e) {
       console.error("执行失败:", e);
-      alert("操作失败: " + e.message);
+      alert("操作失败: " + errText(e));
     } finally {
       overlay.remove(); // 无论成功失败,都关闭确认弹窗
     }

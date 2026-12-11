@@ -19,6 +19,13 @@
 - **验证状态（用户确认，不重复测试）**：Windows ARM64 真机安装及运行正常；Android ARM64 真机运行正常；Windows ↔ Android 完整通信由维护者完成验证。本地门禁：`cargo fmt --check` 干净、clippy(desktop) `-D warnings` 干净、`cargo test --features web` **123 passed**（新增 pin fail-closed/过期证书/签名 DID/Trusted 门禁/地址校验等回归）；desktop 全量测试以 CI（ubuntu）为准（本机 desktop 测试二进制有既有 DLL 入口点问题）。Release 门禁链：audit + rust-tests + Windows 双架构 + Android 签名 APK + 模拟器冒烟全绿后自动发布 v0.2.0-beta.4 Pre-release。
 - **残余风险（已评估接受）**：Android FD 来源无登记表（Kotlin 直接注入 fd 全局变量，完全防伪造需原生侧注册改造；现已加 fd≥3 守卫，威胁需 WebView 脚本执行，本轮无可达 XSS 链）；内部对等端口对本机进程的广播订阅（文件端点已由签名头关闭，WS 订阅对纯本机连接保留）；Windows 身份文件依赖 `%APPDATA%` 默认 ACL（自定义共享目录请勿存放）；UI 面 Host 白名单已加，但回环自动下发 Cookie 的设计对同机进程仍开放（单用户本机模型）。详见最终报告。
 
+### 2026-12-11 beta.4 文件发送回归修复（beta.5）
+
+- **用户实测发现 beta.4 文件发送故障**：选择文件发送后界面没有发送记录，随后弹「文件发送失败: 发送失败: undefined」。根因：beta.4 的 Trusted 门禁在后端拒绝未确认对端（按设计），错误字符串经 Tauri invoke 以纯字符串形式拒绝，前端 `api.js` 按 `e.message` 取值得到 `undefined` 再抛出，UI 层同样拼 `e.message`，最终只剩乱码且无确认引导。另发现本机设备指纹无展示入口，无法与对端徽章互相比对。
+- **修复**：① `api.js` 新增 `errText()` 统一提取字符串/Error 错误文本，发送链与 13 处 alert 站点改走该助手，接收文件失败同样弹窗提示；② 发送前信任确认：`sendFile`/`sendFileByPath`/Android 分享发送入口先调 `ensurePeerConfirmed`（已确认直行、未确认弹窗核对指纹、取消不发送、不再静默无反馈），`showConfirm` 补 `onCancel`；③ 设置面板新增「本机设备指纹」展示（分组格式，与对方徽章同格式互相比对）。后端门禁逻辑未变（未确认不传文件的设计保留）。
+- **未覆盖说明**：本环境无 GUI 双机，端到端文件发送无法在此复测；CI 模拟器门禁只覆盖安装/启动/UI，不覆盖对等文件传输。此次以错误透传代码路径 + node 语法检查 + 既有 Rust 回归（128 项）验证，到真机的最终确认仍以用户实测为准。
+- 升版 `0.2.0-beta.5`（Android versionCode 4），与 beta.4 同签名，可覆盖升级；tag `v0.2.0-beta.5` 独立发布，不覆盖 beta.4 资产。
+
 ### 2026-12-09 本会话进展（HISTORY）
 
 - **【本轮·Android 身份对齐 + 版本升至 0.2.0-beta.2】** 承接上一版 `0.2.0-beta.1`，将 Android 工程标识从 `com.lanchat.app` 全面对齐到 `com.lanchat.next`（与 `tauri.conf.json` 的 identifier 一致）：`build.gradle.kts` 的 `namespace` / `applicationId`；三个 Kotlin 类由 `java/com/lanchat/app/` 移至 `java/com/lanchat/next/`（package 声明、广播 action `com.lanchat.next.SHARE_RECEIVED`、MainActivity className 比较、FdContentProvider 的 content URI 注释）；`proguard-rules.pro` 三条 keep 规则；Rust JNI 导出 `Java_com_lanchat_next_{FdContentProvider_nativeGetClonedFd,FdContentProvider_nativeGetFileSize,MainActivity_nativeOnSafFileSelected}`；`commands.rs` 的 `content://com.lanchat.next.fdprovider/...`；`config_file.rs` / `db.rs` 的数据目录 join 与注释。新增 `res/xml/network_security_config.xml`（仅放行 loopback `127.0.0.1` / `localhost` 明文），`AndroidManifest.xml` 以 `android:networkSecurityConfig` 替换 `android:usesCleartextTraffic="true"`（权限、ShareActivity、两个 provider 均保持不变），因对等流量已是 HTTPS/WSS+mTLS，OS 层禁止 LAN 明文、保留 `ui.js` 的 loopback 缩略图端点。新增 `app/tauri.properties`（`versionCode=1`、`versionName=0.2.0-beta.2`）。版本由 `0.2.0-beta.1` 升至 `0.2.0-beta.2`，同步 `src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`README.md`、`README_CN.md`、`AGENTS.md`、`docs/BUILD.md`、`docs/RELEASE_VERIFICATION.md`。本轮按要求未运行 cargo / build / tests。

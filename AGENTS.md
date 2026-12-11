@@ -8,12 +8,12 @@ LANChat 是一个局域网即时通信与文件传输应用，无注册、无中
 
 - 平台：Linux 桌面、Windows 桌面（x64 / ARM64）、Android、独立 Web 服务端
 - 技术栈：Rust 2021 + Axum + SQLx/SQLite + tokio-tungstenite；桌面外壳为 Tauri v2；前端为原生 JS（无构建步骤，`src/` 即产物）
-- 版本：`0.2.0-beta.4`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处需同步；Android versionCode 为 `3`）
+- 版本：`0.2.0-beta.5`（`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/gen/android/app/tauri.properties` 三处需同步；Android versionCode 为 `4`）
 - 独立发行版名称：`LANChat-Next`，应用标识 `com.lanchat.next`（与原版 `com.lanchat.app` 隔离，数据目录独立）。上游为 `cap153/LANChat`，其原始提交历史与版权声明保留。许可证事项已解决（根目录 `LICENSE`，MIT，版权行 `Copyright (c) 2026 zhihao2022 (LANChat-Next modifications)`，仅覆盖本项目新增改动），不再是发布阻断项，见 `docs/LICENSE_STATUS.md` 与 `THIRD_PARTY_NOTICES.md`。
 
 **安全模型一句话：局域网内的对端默认不可信。** 一切来自网络的输入（UDP 心跳、WS 消息、HTTP 请求、文件名、peer 名称）都按攻击者可控处理。
 
-> ⚠️ **当前状态：0.2.0-beta.4 预发布。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`）；2026-12-11 完成最终独立安全审查（TLS fail-closed、TOFU 文件门禁与确认路径、对等面签名 DID 头等，见 `docs/PROGRESS.md` 最新一节）。Windows ARM64 与 Android ARM64 真机安装/运行正常，**Windows ↔ Android 完整通信已由维护者真机验证通过**，不再是待办；仍为 beta，建议在隔离局域网验证，不要作为正式版对外分发。Android 签名密钥已于 beta.4 轮换（旧钥经公开 Artifact 中转作废，见 `docs/ANDROID_SIGNING.md`），beta.4 无法覆盖 beta.1–beta.3。许可证事项已解决，不再是发布阻断项（见 `docs/LICENSE_STATUS.md`、`THIRD_PARTY_NOTICES.md`）。
+> ⚠️ **当前状态：0.2.0-beta.5 预发布。** `docs/P0_REVIEW.md` 记录的 P0-1 ~ P0-7 已由 S1/S2/S5 修复并有回归测试（见 `docs/PROGRESS.md`）；2026-12-11 完成最终独立安全审查（TLS fail-closed、TOFU 文件门禁与确认路径、对等面签名 DID 头等，见 `docs/PROGRESS.md` 最新一节）。Windows ARM64 与 Android ARM64 真机安装/运行正常，**Windows ↔ Android 完整通信已由维护者真机验证通过**，不再是待办；仍为 beta，建议在隔离局域网验证，不要作为正式版对外分发。Android 签名密钥已于 beta.4 轮换（旧钥经公开 Artifact 中转作废，见 `docs/ANDROID_SIGNING.md`），beta.4 起无法覆盖 beta.1–beta.3（beta.5 与 beta.4 同签名可覆盖升级）。beta.5 修复 beta.4 文件发送错误信息显示 undefined、无发送前确认引导的问题（见 `docs/PROGRESS.md`）。许可证事项已解决，不再是发布阻断项（见 `docs/LICENSE_STATUS.md`、`THIRD_PARTY_NOTICES.md`）。
 
 ## 2. 架构地图
 

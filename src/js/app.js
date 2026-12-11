@@ -362,6 +362,8 @@ function cancelShareDialog() {
 
 // 处理分享到指定用户
 async function handleShareToUser(userId, userName, userAddr, sharedFiles) {
+  // 发送前确认该对端已被信任（取消则不发送，弹窗保持打开）。
+  if (!(await ensurePeerConfirmed({ id: userId, name: userName }))) return;
   console.log("[JS-App] 分享文件到:", userName);
 
   // 用户确认发送，前端立刻交出 FD 的管理权！
@@ -386,7 +388,7 @@ async function handleShareToUser(userId, userName, userAddr, sharedFiles) {
       console.log("[JS-App] 文件发送成功:", fileInfo.fileName);
     } catch (e) {
       console.error("[JS-App] 文件发送失败:", fileInfo.fileName, e);
-      alert(`发送文件失败: ${fileInfo.fileName}\n${e.message}`);
+      alert(`发送文件失败: ${fileInfo.fileName}\n${errText(e)}`);
     }
   }
 
