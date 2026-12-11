@@ -1073,19 +1073,9 @@ impl TransportManager {
                         mgr3.fail_session(&sess3, "peer_connection_failed").await;
                         break;
                     }
-                    "disconnected" => {
-                        // 瞬态断开可能自愈；给 10s 观察窗后仍未恢复则失败
-                        let s4 = sess3.clone();
-                        let m4 = mgr3.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            let st = *s4.state.lock().await;
-                            if st == P2pState::Connected && !s4.cancelled.load(Ordering::SeqCst) {
-                                // 状态仍显示 Connected 但 PC 已断开：以 pair 复核为准。
-                                m4.fail_session(&s4, "peer_connection_disconnected").await;
-                            }
-                        });
-                    }
+                    // "disconnected" 仅记录不处置：协商期瞬态断开常见，
+                    // 持续路径丢失由 monitor_pair 的选中候选对复查负责。
+                    "disconnected" => {}
                     _ => {}
                 }
             }
@@ -1333,7 +1323,23 @@ impl TransportManager {
             }
         };
         let negotiated = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
-        negotiated.as_deref() == Some(b"lanchat/2")
+        if negotiated.as_deref() != Some(b"lanchat/2") {
+            return false;
+        }
+        // 优雅收尾再丢弃：TLS 1.3 客户端在收到服务端 Finished 后即完成本地
+        // 握手，但其自身 Finished 飞行需经 DcStream 写泵送达对端；立即 drop
+        // 会与泵任务的异步发送竞态，导致对端在 Finished 到达前 EOF。
+        // 先 shutdown（flush close_notify 并推进泵队列），再给泵留排空宽限。
+        let mut tls = tls;
+        {
+            use tokio::io::AsyncWriteExt as _;
+            // flush 强迫 rustls 把 TLS1.3 的 client Finished 飞行写入底层流
+            // （connect 完成时它可能仍滞留在 rustls 输出缓冲中）。
+            let _ = tokio::time::timeout(Duration::from_secs(3), tls.flush()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), tls.shutdown()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        true
     }
 
     async fn monitor_pair(&self, session: Arc<Session>) {
@@ -1635,9 +1641,17 @@ impl TransportManager {
         let existing = { self.sessions.lock().await.get(&from).cloned() };
         if let Some(existing) = existing {
             let st = *existing.state.lock().await;
-            if existing.initiator && st == P2pState::Signaling {
-                // Glare：我方仅在等 accept —— 让行来方，取消自方等待。
-                self.close_session(&from, true).await;
+            if existing.initiator
+                && (st == P2pState::Signaling || st == P2pState::IceNegotiating)
+            {
+                // Glare：我方刚发起尚未连通。字典序小者胜：对方 DID 更小则让行
+                // 并取消自方；我方更小则忽略来方（对方的 offer 到达时同样规则）。
+                if from.as_str() < self.my_did.as_str() {
+                    // Glare：让行来方，取消自方会话。
+                    self.close_session(&from, true).await;
+                } else {
+                    return;
+                }
             } else if !st.is_terminal() {
                 return;
             }

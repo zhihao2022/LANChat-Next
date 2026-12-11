@@ -1,7 +1,7 @@
 # LANChat-Next —— 预发布（tag 触发）
 #
 # 触发方式：
-#   - push 形如 v0.2.0-beta.7 的 tag
+#   - push 形如 v0.3.0-beta.1 的 tag
 #   - 或 workflow_dispatch（指定已存在的 tag；留空则只构建、不发布）
 #
 # 发布门槛：Rust 回归测试（fmt/clippy/test）+ 依赖审计通过 + Windows x64 / ARM64 NSIS
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已存在的 tag（例如 v0.2.0-beta.7）。留空则只构建、不发布 Release。'
+        description: '已存在的 tag（例如 v0.3.0-beta.1）。留空则只构建、不发布 Release。'
         required: false
         type: string
 
@@ -256,7 +256,7 @@ jobs:
           prerelease: true
           generate_release_notes: true
           body: |
-            ## LANChat-Next 0.2.0-beta.7（预发布）
+            ## LANChat-Next 0.3.0-beta.1（预发布）
 
             beta.6 之后的修复发布。安全基线不变：Ed25519 设备身份 + TOFU 信任 +
             UDP v2 心跳验签/防重放、控制面/对等面分离 + WS 签名认证 + 会话 Cookie、
@@ -311,16 +311,16 @@ jobs:
 
             | 架构 | 安装包 |
             | --- | --- |
-            | Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` |
-            | Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` |
-            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.2.0-beta.7_arm64.apk` |
+            | Windows x64 | `LANChat-Next_0.3.0-beta.1_x64-setup.exe` |
+            | Windows ARM64 | `LANChat-Next_0.3.0-beta.1_arm64-setup.exe` |
+            | Android ARM64 (arm64-v8a) | `LANChat-Next_0.3.0-beta.1_arm64.apk` |
 
             校验：见 `SHA256SUMS.txt`，Windows 下运行
             `Get-FileHash -Algorithm SHA256 .\<文件名>.exe` 比对。
 
             Android APK 使用新发布密钥签名（非 debug 签名），仅含 arm64-v8a 原生库；
             签名证书指纹见 `APKSIGNER_VERIFY.txt`。安装前请先卸载 beta.1–beta.3：
-            `adb install LANChat-Next_0.2.0-beta.7_arm64.apk`，或把 APK 复制到手机后
+            `adb install LANChat-Next_0.3.0-beta.1_arm64.apk`，或把 APK 复制到手机后
             点击安装（需在系统设置中允许安装未知来源应用）。
 
             ### 已知限制

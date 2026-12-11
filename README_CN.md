@@ -1,6 +1,6 @@
 # LANChat-Next
 
-LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无需注册、无中心服务器：同一网络中的设备会自动发现彼此并直接通信。当前版本为 `0.2.0-beta.7`（应用标识 `com.lanchat.next`），是基于 [cap153/LANChat](https://github.com/cap153/LANChat) 的独立发行版。
+LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无需注册、无中心服务器：同一网络中的设备会自动发现彼此并直接通信。当前版本为 `0.3.0-beta.1`（应用标识 `com.lanchat.next`），是基于 [cap153/LANChat](https://github.com/cap153/LANChat) 的独立发行版。
 
 > Beta 预发布版本：使用前请先阅读「已知限制」。
 
@@ -15,17 +15,27 @@ LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无�
 
 对端之间的传输加密由 TLS 提供。这不是经过安全审计或保证绝对安全的系统：在确认对端身份之前，请将局域网对端视为不可信。
 
+## 跨网络 P2P（0.3.0 新增）
+
+不同网络的设备（例如两个办公室、各自处于运营商 NAT 之后）可通过 WebRTC DataChannel 直接互通——不设 TURN 中继、不设业务中继：直连建立不了就失败，不绕行第三方。
+
+- P2P **默认关闭**。在「设置 → P2P」中开启，填写信令服务器地址（`wss://…`）与可选 STUN（`stun:…`，TURN 地址会被拒绝）。信令服务使用随发布产物附带的 `lanchat-signaling`（部署见 [docs/P2P_DEPLOYMENT.md](docs/P2P_DEPLOYMENT.md)），也可指向你信任的服务器——信令只负责连接协商（签名保护的 SDP/ICE 交换），从不承载聊天或文件内容。
+- 添加跨网络设备：在一台设备打开 P2P 面板生成邀请，复制到另一台设备导入；随后通过独立渠道（如口头核对）比对设备指纹，并在聊天头部确认信任——仅导入邀请不会自动获得文件传输权限。
+- 设备列表与聊天头部会显示实际路径（`LAN` / `P2P`），连接失败时显示原因代码。两条路径都可用时优先 LAN。
+- 限制：直连-only 意味着某些 NAT 组合（如对称 NAT 对对称 NAT、严格 CGNAT）会连接失败，这是刻意不设 TURN 回退的取舍。Android 上使用 P2P 时请保持应用在前台（系统可能挂起后台网络）。本机双实例测试已验证协议与业务链路；真实双 SIM 运营商 NAT 穿透尚待实测，设计与测试状态见 [docs/P2P_DESIGN.md](docs/P2P_DESIGN.md)。
+
 ## 支持平台与下载
 
 请只从官方 GitHub Releases 页面下载：
-<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.2.0-beta.7>
+<https://github.com/zhihao2022/LANChat-Next/releases/tag/v0.3.0-beta.1>
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows x64 | `LANChat-Next_0.2.0-beta.7_x64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
-| Windows ARM64 | `LANChat-Next_0.2.0-beta.7_arm64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
-| Android ARM64 | `LANChat-Next_0.2.0-beta.7_arm64.apk` | 使用轮换后的发布密钥签名，包名 `com.lanchat.next`（请先卸载 beta.1–beta.3） |
+| Windows x64 | `LANChat-Next_0.3.0-beta.1_x64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Windows ARM64 | `LANChat-Next_0.3.0-beta.1_arm64-setup.exe` | NSIS 安装包，CI 构建，未签名（会出现 SmartScreen 警告） |
+| Android ARM64 | `LANChat-Next_0.3.0-beta.1_arm64.apk` | 使用轮换后的发布密钥签名，包名 `com.lanchat.next`（请先卸载 beta.1–beta.3） |
 | 独立 Web 服务端 | `lanchat-web`（Axum） | 可运行于服务器或无图形界面主机，通过浏览器访问；见下方浏览器限制 |
+| 信令服务 | `lanchat-signaling`（Axum） | 跨网络 P2P 的可选协调服务，不承载聊天/文件数据；部署见 [docs/P2P_DEPLOYMENT.md](docs/P2P_DEPLOYMENT.md) |
 | Linux 桌面 | 保留构建脚本与配置 | 本版本不作为发布目标 |
 
 ## 快速开始
@@ -33,13 +43,13 @@ LANChat-Next 是一个局域网（LAN）即时通信与文件传输工具，无�
 1. 从上述官方 Releases 页面下载对应平台的产物，并用 `SHA256SUMS.txt` 校验 SHA-256：
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.2.0-beta.7_x64-setup.exe
+   Get-FileHash -Algorithm SHA256 .\LANChat-Next_0.3.0-beta.1_x64-setup.exe
    ```
 
 2. 安装。Windows 上运行 NSIS 安装包，SmartScreen 提示时选择「更多信息」→「仍要运行」。Android 上使用以下命令安装 APK：
 
    ```bash
-   adb install LANChat-Next_0.2.0-beta.7_arm64.apk
+   adb install LANChat-Next_0.3.0-beta.1_arm64.apk
    ```
 
    也可以把 APK 复制到手机后点击安装（需允许安装未知来源应用）。

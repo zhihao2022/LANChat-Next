@@ -19,6 +19,11 @@ use webrtc::peer_connection::{
     PeerConnection, PeerConnectionEventHandler, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
 };
 
+fn dc_debug() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var("LANCHAT_P2P_DEBUG_DC").is_ok())
+}
+
 /// DataChannel 底层分帧上限（字节）。保守取 16KiB，并再与协商出的
 /// max_message_size 取较小者由泵任务执行侧保证（见 transport 建流处）。
 pub const DC_FRAME_MAX: usize = 16384;
@@ -42,6 +47,8 @@ impl DcStream {
         let (app, pump) = tokio::io::duplex(DC_STREAM_BUF);
         let opened = Arc::new(AtomicBool::new(false));
         let open_notify = Arc::new(Notify::new());
+        let debug = dc_debug();
+        let dc_id = dc.id();
 
         let (pump_read, pump_write) = split(pump);
         // 读泵（DC → duplex）
@@ -54,10 +61,16 @@ impl DcStream {
                 loop {
                     match dc_r.poll().await {
                         Some(DataChannelEvent::OnOpen) => {
+                            if debug {
+                                eprintln!("[P2P-DC] id={dc_id} read OnOpen");
+                            }
                             opened_r.store(true, Ordering::SeqCst);
                             open_notify.notify_waiters();
                         }
                         Some(DataChannelEvent::OnMessage(msg)) => {
+                            if debug {
+                                eprintln!("[P2P-DC] id={dc_id} read msg {}B", msg.data.len());
+                            }
                             opened_r.store(true, Ordering::SeqCst);
                             open_notify.notify_waiters();
                             if pump_write.write_all(&msg.data).await.is_err() {
@@ -66,8 +79,18 @@ impl DcStream {
                         }
                         Some(DataChannelEvent::OnClose)
                         | Some(DataChannelEvent::OnClosing)
-                        | None => break,
-                        Some(DataChannelEvent::OnError) => break,
+                        | None => {
+                            if debug {
+                                eprintln!("[P2P-DC] id={dc_id} read close/end");
+                            }
+                            break;
+                        }
+                        Some(DataChannelEvent::OnError) => {
+                            if debug {
+                                eprintln!("[P2P-DC] id={dc_id} read OnError");
+                            }
+                            break;
+                        }
                         _ => {}
                     }
                 }
@@ -87,19 +110,39 @@ impl DcStream {
                     match pump_read.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {
+                            if debug {
+                                eprintln!("[P2P-DC] id={dc_id} write pump read {n}B");
+                            }
                             // 发送前等 DC open（数据可先在 duplex 中缓冲）；
-                            // DC 已关闭时 opened 被读泵置位，随后 writable/send 失败退出。
+                            // DC 已关闭时 opened 被读泵置位，随后 send 失败退出。
+                            // 不预调用 writable()：设置了发送缓冲上限后 send 本身
+                            // 即阻塞背压，writable 在限额边缘可能直接报错并误关通道。
                             while !opened2.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
-                            if dc2.writable().await.is_err() {
-                                break;
-                            }
                             if dc2.send(BytesMut::from(&buf[..n])).await.is_err() {
+                                eprintln!("[P2P-DC] id={dc_id} 写泵 send 失败，关闭通道（{} 字节未送达）", n);
                                 break;
+                            } else if debug {
+                                eprintln!("[P2P-DC] id={dc_id} write sent {n}B");
                             }
                         }
                         Err(_) => break,
+                    }
+                }
+                // EOF 后先等发送缓冲排空（outstanding_bytes 归零）再 close：
+                // dc.send 仅入队不等送达，立即 close 会丢弃在途消息
+                // （小帧的 WS 认证/文本帧即如此丢失）。上限 3s 防对端已死时挂起。
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    match dc2.outstanding_bytes().await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
                     }
                 }
                 let _ = dc2.close().await;

@@ -1,6 +1,6 @@
 [package]
 name = "lanchat"
-version = "0.2.0-beta.7"
+version = "0.3.0-beta.1"
 edition = "2021"
 license = "MIT"
 default-run = "lanchat"
